@@ -121,7 +121,9 @@ def agy(fg):
 
 def agent_of(fg):
     name = os.path.basename((fg.get("argv") or [""])[0])
-    return "claude" if fg.get("name") == "claude" else name if name in ("pi", "codex", "agy") else None
+    if fg.get("name") == "claude":
+        return "claude"
+    return name if name in ("claude", "pi", "codex", "agy") else None
 
 
 def agy_session(fg):

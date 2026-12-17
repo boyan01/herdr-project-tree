@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "mods", "chat-view"))
 sys.path.insert(0, os.path.join(ROOT, "mods", "space-tree"))
 
+import live  # noqa: E402
 import reply  # noqa: E402
 import transcript  # noqa: E402
 
@@ -24,6 +25,16 @@ def write_jsonl(records):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     f.close()
     return f.name
+
+
+class AgentDetectionTests(unittest.TestCase):
+    def test_claude_with_version_as_process_name(self):
+        fg = {"name": "2.1.347", "argv": ["/usr/local/bin/claude", "--resume"]}
+        self.assertEqual(live.agent_of(fg), "claude")
+        self.assertIsNone(live.agent_of({"name": "2.1.347", "argv": ["other", "claude"]}))
+
+    def test_claude_by_process_name_without_argv(self):
+        self.assertEqual(live.agent_of({"name": "claude"}), "claude")
 
 
 class TranscriptParserTests(unittest.TestCase):
