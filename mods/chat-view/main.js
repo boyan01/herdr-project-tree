@@ -4,10 +4,10 @@
 // parts.js draws the small things; this file holds the state and the page.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, run, theme, layout, window, checking, notify, openOverlay, home, pickFiles } from "herdr";
+import { spaces, panes, terminals, focused, run, theme, layout, window, checking, notify, openOverlay, home, pickFiles } from "herdr";
 import * as source from "./source.js";
 import { parsePrompt, samePrompt, isSameQuestion, isFreeText, rowOfOption, stepsTo, moveKeys } from "./prompt.js";
-import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, elapsed, modelName, tokens, turnStart, userText, sender, isAsk, imagePaths, plainFences } from "./turns.js";
+import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, toolSummary, shorten, elapsed, modelName, tokens, turnStart, userText, sender, isAsk, imagePaths, plainFences } from "./turns.js";
 import { icon, spinner, mono, toolDetail, todoList, picture } from "./parts.js";
 
 const WIDTH = 780;
@@ -71,7 +71,8 @@ export default class ChatView extends View {
     this.scroll = ScrollHandle.new();
     this.rowCount = 0;
     this.settling = 0;
-    this.groups = [];
+    this.groups = []; // rows(); drawn from `first` on, with `above` messages before it
+    this.first = this.above = 0;
     this.scaled = new Map(); // "height path" -> source.scaled()
     this.toScale = [];
     this.scaling = 0;
@@ -108,8 +109,10 @@ export default class ChatView extends View {
       this.input.set_value(this.chat.draft);
       this.prompt = this.answering = null;
       this.stopping = 0;
-    }
-    this.toBottom(cx, true);
+      this.toBottom(cx, true);
+      const there = new Set(terminals().map((x) => x.address));
+      for (const [id, chat] of this.chats) if (id !== terminal && !there.has(id) && !chat.draft) this.chats.delete(id);
+    } else if (this.stuck()) this.toBottom(cx, true); // back from the terminal: where it was left
     cx.spawn((cx) => this.follow(cx, terminal, this.chat, turn));
   }
 
@@ -157,6 +160,7 @@ export default class ChatView extends View {
     const p = visible() ? chatPane() : null;
     if (!p) return;
     if (!this.atBottom() && this.stuck()) this.toBottom(cx);
+    if (this.chat.sending.length) this.settleSent(this.chat), cx.notify();
     if (p.status === "blocked") this.readPrompt(cx);
     else if (this.prompt) { this.prompt = null; cx.notify(); }
     if (p.status === "working") cx.notify(); // the clock
@@ -166,7 +170,7 @@ export default class ChatView extends View {
   // Everything is there to scroll to, but only the rows near are drawn: they grow
   // upwards as the top comes near, from messages read ahead.
   extend(cx) {
-    const chat = this.chat, at = this.first ?? 0;
+    const chat = this.chat, at = this.first;
     if (!this.following || chat.phase !== "ready" || this.hidden) return;
     if (chat.start > 0 && !chat.older && this.above < OLDER) this.loadOlder(cx, chat);
     const { height } = this.scroll.viewport_size(), { y } = this.scroll.offset();
@@ -241,8 +245,12 @@ export default class ChatView extends View {
 
   // A sent message shows at once, until the session has it.
   settleSent(chat) {
-    const known = [...chat.items.filter((it) => it.kind === "user").slice(-12).map((it) => userText(it.text)), ...chat.queued.map((q) => userText(q.text))];
-    chat.sending = chat.sending.filter((s) => Date.now() - s.at < 30000 && !known.some((k, i) => k === s.text && known.indexOf(k, i + 1) < 0 && !s.before.includes(k)));
+    const said = [...chat.items.filter((it) => it.kind === "user"), ...chat.queued], working = chatPane()?.status === "working";
+    chat.sending = chat.sending.filter((s) => {
+      const got = said.find((it) => !s.before.has(it.id) && !(Date.parse(it.time) < s.at - 5000) && userText(it.text) === s.text);
+      if (got) chat.sending.forEach((x) => x.before.add(got.id)); // the same words sent twice are two messages
+      return !got && (working || Date.now() - s.at < 30000); // while it works, some agents only take a message later
+    });
   }
 
   // A plain Enter has put its newline in by the time it is told; Cmd+Enter puts none.
@@ -262,7 +270,7 @@ export default class ChatView extends View {
       this.input.set_value(text);
       return notify({ title: `${this.agentName()} is waiting for an answer`, body: "Answer the question above first.", level: "info" });
     }
-    const files = chat.files, sent = { text: message, at: Date.now(), before: chat.items.filter((it) => it.kind === "user").map((it) => userText(it.text)) };
+    const files = chat.files, sent = { text: message, at: Date.now(), before: new Set([...chat.items.filter((it) => it.kind === "user"), ...chat.queued].map((it) => it.id)) };
     if (!message.startsWith("/")) chat.sending.push(sent);
     chat.files = [];
     this.input.set_value("");
@@ -350,7 +358,10 @@ export default class ChatView extends View {
     cx.spawn(async (cx) => {
       try {
         const next = parsePrompt(await source.screen(terminal));
-        if (terminal === this.terminal && !samePrompt(next, this.prompt)) { this.prompt = next; this.toBottom(cx); }
+        if (terminal === this.terminal && !samePrompt(next, this.prompt)) {
+          this.prompt = next;
+          if (this.stuck()) this.toBottom(cx);
+        }
       } catch (e) { console.warn("chat-view prompt", words(e)); }
       this.reading = false;
       cx.notify();
@@ -358,7 +369,7 @@ export default class ChatView extends View {
   }
 
   // The screen is read again first: an answer goes only to the question it was meant for.
-  answer(cx, id, seen, keysFor) {
+  answer(cx, id, seen, keysFor, typed) {
     if (this.answering) return;
     this.answering = id;
     const terminal = this.terminal;
@@ -367,10 +378,15 @@ export default class ChatView extends View {
       try {
         const now = parsePrompt(await source.screen(terminal));
         if (!now || !isSameQuestion(now, seen)) notify({ title: "The question changed", body: "Nothing was sent.", level: "info" });
-        else for (const step of keysFor(now)) {
-          if (step.text !== undefined) await source.send(terminal, step.text, true);
-          else if (step.length) await source.keys(terminal, step);
-          await cx.sleep(200);
+        else {
+          const steps = keysFor(now);
+          if (!steps.length) throw new Error("The choice isn't on the screen any more. Nothing was sent.");
+          for (const step of steps) {
+            if (step.text !== undefined) await source.send(terminal, step.text, true);
+            else if (step.length) await source.keys(terminal, step);
+            await cx.sleep(200);
+          }
+          if (typed && terminal === this.terminal && this.input.value().trim() === typed) this.input.set_value("");
         }
       } catch (e) { this.failed("Couldn't answer", e); }
       this.answering = null;
@@ -387,11 +403,10 @@ export default class ChatView extends View {
         this.input.focus();
         return notify({ title: "Type your answer below", body: "Then pick this choice again to send it.", level: "info" });
       }
-      this.answer(cx, i, seen, (p) => {
+      return this.answer(cx, i, seen, (p) => {
         const n = stepsTo(p, rowOfOption(p, i));
         return n === null ? [] : [moveKeys(n), { text: typed }];
-      });
-      return this.input.set_value("");
+      }, typed);
     }
     this.answer(cx, i, seen, (p) => {
       if (p.options[i].keys?.length) return p.options[i].keys;
@@ -405,7 +420,14 @@ export default class ChatView extends View {
   agentName() { return NAMES[this.chat.session?.agent] ?? chatPane()?.program.name ?? "the agent"; }
 
   isOpen(id, byDefault = false) { return this.chat.open.get(id) ?? byDefault; }
-  toggle(id, now, cx) { this.chat.open.set(id, !now); cx.notify(); }
+  // What was opened stays put, even when it pushes the end out of sight.
+  toggle(id, now, cx) {
+    this.chat.open.set(id, !now);
+    this.settling++;
+    this.hidden = false;
+    this.rest = Infinity;
+    cx.notify();
+  }
 
   row(id, child, gap = 18) {
     return div().id(id).flex_none().w_full().px(24).pt(gap).child(div().w_full().max_w(WIDTH).mx_auto().child(child));
@@ -415,16 +437,20 @@ export default class ChatView extends View {
     return div().w_full().text_size(size).line_height(1.65).text_color(color).child(TextView.markdown(id, plainFences(text)).selectable(true).raw_html(false));
   }
 
-  // Pictures a message names by path are shown with it, once known to exist.
+  // Pictures a message names by path are shown with it, once known to exist. One named
+  // again may have been made, or made anew, since.
   findPictures(cx, chat, items) {
-    const paths = items.flatMap((it) => (it.kind === "user" || it.kind === "assistant" ? imagePaths(it.text) : [])).filter((p) => !chat.named.has(p));
+    const paths = [...new Set(items.flatMap((it) => (it.kind === "user" || it.kind === "assistant" ? imagePaths(it.text) : [])))];
     if (!paths.length) return;
-    paths.forEach((p) => chat.named.set(p, null));
     const full = (p) => p.replace(/^~/, home());
     cx.spawn(async (cx) => {
       const found = new Set(await source.linkPictures(paths.map(full)));
       const stick = this.stuck();
       paths.forEach((p) => found.has(full(p)) && chat.named.set(p, full(p)));
+      for (const key of this.scaled.keys()) {
+        const [, height, path] = /^(\d+) (.+)$/s.exec(key);
+        if (found.has(path)) this.toScale.push({ key, path, height: Number(height) });
+      }
       if (chat === this.chat && stick) this.toBottom(cx);
       cx.notify();
     });
@@ -473,21 +499,25 @@ export default class ChatView extends View {
   user(t, id, item, note) {
     const pictures = this.picturesOf(item);
     // Attached files are sent as paths before the text: the picture says it already.
-    const text = userText(item.text).split(/(?<=\s)/).reduce((out, w) => (out || !this.chat.named.get(w.trim()) ? out + w : out), "");
+    const whole = userText(item.text).split(/(?<=\s)/).reduce((out, w) => (out || !this.chat.named.get(w.trim()) ? out + w : out), "");
+    const short = shorten(whole), all = this.isOpen(`${id}-all`), text = short && !all ? short : whole;
     return v_flex().w_full().items_end().gap(5).pl(48)
       .children(pictures.map((p, i) => this.picture(`${id}-img${i}`, p, 200)))
       .when(Boolean(text), (el) => el.child(div().id(`${id}-b`).max_w("100%").px(14).py(9).rounded(14).bg(t.raised).text_size(13.8).line_height(1.55).text_color(t.foreground)
-        .child(TextView.markdown(`${id}-t`, text.replace(/([\\`*_{}[\]()#+\-.!|<>~&$])/g, "\\$1").replace(/https?:\\?\/\/\S+/g, (u) => `<${u.replace(/\\(.)/g, "$1")}>`).replace(/\n/g, "\\\n")).selectable(true))))
-      .when(Boolean(note), (el) => el.child(h_flex().gap(4).items_center().text_size(11).text_color(t.dim).child(icon(note.startsWith("From") ? "terminal" : "clock", 10, t.dim)).child(note)));
+        .child(TextView.markdown(`${id}-t`, text.replace(/([\\`*_{}[\]()#+\-.!|<>~&$])/g, "\\$1").replace(/https?:\\?\/\/\S+/g, (u) => `<${u.replace(/\\(.)/g, "$1")}>`).replace(/\n/g, "\\\n")).selectable(true))
+        .when(Boolean(short), (x) => x.child(div().id(`${id}-all`).pt(4).text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => this.toggle(`${id}-all`, all, cx)).child(all ? "Show less" : "Show all")))))
+      .when(Boolean(note), (el) => el.child(h_flex().gap(4).items_center().text_size(11).text_color(t.muted).child(icon(note.startsWith("From") ? "terminal" : "clock", 10, t.dim)).child(note)));
   }
 
+  /** @param {any} t @param {string} id @param {boolean} open @param {string} label @param {{lead?: any, tail?: any, size?: number}} [more] */
   fold(t, id, open, label, { lead, tail, size = 13 } = {}) {
     return h_flex().id(id).max_w("100%").gap(6).items_center().cursor_pointer().text_size(size).text_color(t.muted)
       .hover((s) => s.text_color(t.foreground))
       .on_click((_e, cx) => this.toggle(id, open, cx))
       .when(Boolean(lead), (el) => el.child(lead))
       .child(div().min_w(0).truncate().child(label))
-      .when(Boolean(tail), (el) => el.child(div().flex_none().text_color(t.dim).child(tail)))
+      .when(Boolean(tail), (el) => el.child(div().flex_none().text_color(t.muted).child(tail)))
       .child(icon(open ? "chevron-down" : "chevron-right", 11, t.dim));
   }
 
@@ -500,7 +530,7 @@ export default class ChatView extends View {
         .on_click((_e, cx) => this.toggle(id, open, cx))
         .child(icon(toolIcon(tool.name), 12, t.dim))
         .child(div().flex_none().text_size(12.5).font_medium().text_color(tool.is_error ? t.blocked : t.muted).child(toolName(tool.name)))
-        .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(11.5).text_color(t.dim).child((tool.summary ?? "").split("\n")[0]))
+        .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(11.5).text_color(t.muted).child(toolSummary(tool)))
         .child(state))
       .when(open, (el) => el.child(div().w_full().pl(26).pr(7).pt(3).pb(6).child(toolDetail(t, id, tool))))
       .when(pictures.length > 0, (el) => el.child(div().w_full().pl(26).py(4).child(this.strip(id, pictures, 160))));
@@ -515,18 +545,17 @@ export default class ChatView extends View {
 
   steps(t, group, live) {
     const { id, items, tools } = group, open = this.isOpen(id), last = items.at(-1);
-    const running = tools.find((x) => !x.done), thinking = live && last.kind === "thinking";
+    const thinking = live && last.kind === "thinking";
     if (!tools.length) return v_flex().w_full().gap(8).children(items.map((it) => this.thought(t, it, thinking && it === last)));
-    const label = live && running ? running.summary || toolName(running.name) : thinking ? "Thinking" : stepsSummary(tools);
     const shown = open ? items : live ? items.slice(-LIVE_TAIL) : [];
     const failed = tools.some((x) => x.is_error), pictures = shown.length ? [] : items.flatMap((it) => (it.tool ? this.picturesOf(it) : []));
     return v_flex().w_full()
-      .child(h_flex().w_full().child(this.fold(t, id, open, label.split("\n")[0], {
+      .child(h_flex().w_full().child(this.fold(t, id, open, stepsSummary(tools), {
         lead: live ? spinner(12, t.working) : failed ? icon("circle-alert", 12, t.dim) : null,
         tail: !live && group.seconds ? elapsed(group.seconds) : null,
       })))
       .when(pictures.length > 0, (el) => el.child(v_flex().w_full().pt(8).gap(6).child(this.strip(id, pictures.slice(0, STRIP), 120))
-        .when(pictures.length > STRIP, (x) => x.child(div().text_size(11.5).text_color(t.dim).child(`${pictures.length - STRIP} more images inside`)))))
+        .when(pictures.length > STRIP, (x) => x.child(div().text_size(11.5).text_color(t.muted).child(`${pictures.length - STRIP} more images inside`)))))
       .when(shown.length > 0, (el) => el.child(v_flex().w_full().mt(6).ml(5).pl(6).gap(3).border_l(1).border_color(t.border)
         .children(shown.map((it) => (it.kind === "thinking" ? this.thought(t, it, thinking && it === last, 7) : this.tool(t, it.tool))))));
   }
@@ -559,12 +588,12 @@ export default class ChatView extends View {
     if (it.kind === "recap") return this.event(t, id, "sparkles", text, "Recap");
     if (it.tool || text.includes("\n") || text.length > 90) return this.event(t, id, "layers", it.tool?.result || text, text.split("\n")[0]);
     const line = () => div().flex_1().h(1).bg(t.border);
-    return h_flex().w_full().gap(10).items_center().text_size(11.5).text_color(t.dim).child(line()).child(div().max_w("70%").truncate().child(text)).child(line());
+    return h_flex().w_full().gap(10).items_center().text_size(11.5).text_color(t.muted).child(line()).child(div().max_w("70%").truncate().child(text)).child(line());
   }
 
   end(t, r) {
     const copied = this.copied === r.id, d = new Date(r.time), two = (n) => String(n).padStart(2, "0");
-    return h_flex().w_full().gap(8).items_center().text_size(11.5).text_color(t.dim)
+    return h_flex().w_full().gap(8).items_center().text_size(11.5).text_color(t.muted)
       .child(h_flex().id(`copy-${r.id}`).h(22).px(6).ml(-6).gap(5).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("Copy the reply as Markdown").on_click((_e, cx) => this.copy(r.id, r.text, cx))
         .child(icon(copied ? "check" : "copy", 11, copied ? t.done : t.dim)).child(copied ? "Copied" : "Copy"))
@@ -600,7 +629,7 @@ export default class ChatView extends View {
     });
     chat.sending.forEach((s, i) => out.push(this.row(`sending-${i}`, this.user(t, `sending-${i}`, s, "Sending"))));
     chat.queued.forEach((q) => out.push(this.row(`queued-${q.id}`, this.user(t, `queued-${q.id}`, q, "Queued"))));
-    if (chat.phase === "loading") quiet("loading", spinner(13, t.muted));
+    if (chat.phase === "loading") quiet("loading", h_flex().gap(8).items_center().child(spinner(13, t.muted)).child("Loading conversation…"));
     if (chat.phase === "empty" && !chat.sending.length) quiet("empty", `No messages yet. Say something to ${this.agentName()} below.`);
     if (chat.error) quiet("error", div().w_full().text_color(t.blocked).child(chat.error));
     out.push(div().id("end-space").flex_none().h(20).w_full());
@@ -621,11 +650,12 @@ export default class ChatView extends View {
 
   workingBar(t) {
     const from = turnStart(this.chat.items), stopping = Date.now() - this.stopping < 6000;
-    const now = this.chat.items.at(-1), doing = now?.kind === "tool" && !now.tool.done ? (now.tool.summary || toolName(now.tool.name)).split("\n")[0] : "Working…";
+    const now = this.chat.items.at(-1), 
+      doing = !this.stuck() && now?.kind === "tool" && !now.tool.done ? toolSummary(now.tool) || toolName(now.tool.name) : "Working…"; // in sight, the step says it itself
     return h_flex().w_full().h(26).pl(8).pr(4).gap(9).items_center().text_size(12.8).text_color(t.muted)
       .child(spinner(13, t.working))
       .child(div().flex_1().min_w(0).truncate().child(stopping ? "Stopping…" : doing))
-      .when(Boolean(from), (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child(elapsed((Date.now() - from) / 1000))))
+      .when(Boolean(from), (el) => el.child(div().flex_none().text_size(12).text_color(t.muted).child(elapsed((Date.now() - from) / 1000))))
       .child(this.smallButton(t, "stop", h_flex().gap(6).items_center().child(div().size(7).rounded(1.5).bg(t.foreground)).child("Stop"), (_e, cx) => { if (!stopping) this.stop(cx); }));
   }
 
@@ -638,7 +668,7 @@ export default class ChatView extends View {
         .on_click((_e, cx) => { this.chat.todoOpen = !todoOpen; cx.notify(); })
         .child(icon("list-checks", 13, t.muted))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(todoOpen ? "Tasks" : (working && now.activeForm) || now.content))
-        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${done}/${todos.length}`))
+        .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`${done}/${todos.length}`))
         .child(icon(todoOpen ? "chevron-down" : "chevron-right", 11, t.dim)))
       .when(todoOpen, (el) => el.child(div().id("todos-list").w_full().max_h(220).overflow_y_scrollbar().px(13).pb(10).child(todoList(t, "todo", todos, working))));
   }
@@ -658,7 +688,11 @@ export default class ChatView extends View {
       .child(h_flex().w_full().pl(10).pr(4).pt(5).gap(8).items_start()
         .child(div().flex_1().min_w(0).text_size(13.8).font_medium().text_color(t.foreground).child(p?.question ?? `${this.agentName()} is waiting for you`))
         .child(div().id("question-tui").p(4).rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Show terminal").on_click(showTerminal).child(icon("terminal", 13, t.muted))));
-    if (!p) return box.child(div().px(10).pb(8).text_size(12.5).text_color(t.muted).child("The question can't be read from the screen yet. Open the terminal to answer it."));
+    if (!p) {
+      return box.child(h_flex().w_full().pl(10).pr(4).pb(4).gap(12).items_center()
+        .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child("The question can't be read from the screen yet."))
+        .child(this.smallButton(t, "question-open", "Open terminal", showTerminal, true)));
+    }
     const command = c?.command ?? c?.raw;
     if (c) {
       box.child(v_flex().w_full().px(10).pb(4).gap(5).text_size(12.3).text_color(t.muted)
@@ -671,7 +705,7 @@ export default class ChatView extends View {
       h_flex().id(`option-${i}`).w_full().min_h(34).px(10).py(6).gap(10).items_center().rounded(8).cursor_pointer().text_size(13.5)
         .when(o.selected, (el) => el.bg(t.hover)).hover((s) => s.bg(t.selected))
         .on_click((_e, cx) => this.chooseOption(cx, p, i))
-        .child(div().w(14).flex_none().text_size(12).text_color(t.dim).child(o.number))
+        .child(div().w(14).flex_none().text_size(12).text_color(t.muted).child(o.number))
         .when(o.checked !== null, (el) => el.child(icon(o.checked ? "square-check" : "square", 13, o.checked ? t.accent : t.muted)))
         .child(div().flex_1().min_w(0).text_color(t.foreground).child(o.label)
           .when(Boolean(about(o)), (el) => el.child(div().text_size(12).text_color(t.muted).child(about(o) ?? ""))))
@@ -692,7 +726,7 @@ export default class ChatView extends View {
       h_flex().id(`slash-${c.name}`).w_full().h(30).px(9).gap(10).items_center().rounded(8).cursor_pointer()
         .when(i === this.pick, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose(c, cx))
         .child(div().flex_none().text_size(12.8).text_color(t.foreground).child(`/${c.name}`))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(c.description))));
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(c.description))));
   }
 
   step(by, cx) {
@@ -724,7 +758,7 @@ export default class ChatView extends View {
   facts(t, pane) {
     const s = this.chat.settings, fact = (name, text) => h_flex().min_w(0).gap(4).items_center().child(icon(name, 11, t.dim)).child(div().min_w(0).truncate().child(text));
     const branch = pane.branch ?? s?.gitBranch;
-    return h_flex().w_full().h(22).px(6).gap(12).items_center().text_size(11.5).text_color(t.dim)
+    return h_flex().w_full().h(22).px(6).gap(12).items_center().text_size(11.5).text_color(t.muted)
       .when(Boolean(s?.model), (el) => el.child(fact("sparkles", `${modelName(s.model)}${s.effort ? ` · ${s.effort}` : ""}`)))
       .child(fact("folder", tilde(pane.cwd)))
       .when(Boolean(branch) && branch !== "HEAD", (el) => el.child(fact("git-branch", branch)))

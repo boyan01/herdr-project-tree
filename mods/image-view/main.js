@@ -103,6 +103,7 @@ export default class ImageView extends View {
     const n = props().images.length;
     this.index = (this.index + by + n) % n;
     this.fit();
+    this.size = null;
     this.prepare(cx);
     cx.notify();
   }
@@ -112,7 +113,7 @@ export default class ImageView extends View {
     const now = this.now(), { width, height } = this.box;
     if (!now || !height) return;
     const known = this.made.get(now.path);
-    this.size = known ?? null;
+    if (known) this.size = known;
     if (known !== undefined) return;
     this.made.set(now.path, null);
     cx.spawn(async (cx) => {
@@ -121,17 +122,23 @@ export default class ImageView extends View {
         const tall = Math.min(height, (first.height * width) / first.width);
         this.made.set(now.path, tall < height * 0.98 ? await scaled(now.path, tall) : first);
       } catch (e) { notify({ title: "Couldn't show the image", body: String(e?.message ?? e), level: "error" }); }
-      if (this.now()?.path === now.path) this.size = this.made.get(now.path);
+      if (this.now()?.path === now.path) this.size = this.made.get(now.path) ?? this.size;
       cx.notify();
     });
   }
 
   resized({ width, height }, cx) {
+    const first = !this.box.height, mine = (this.sizing = (this.sizing ?? 0) + 1);
     this.box = { width: px(width), height: px(height) };
-    this.made.clear();
-    this.prepare(cx);
     this.move(this.x, this.y);
     cx.notify();
+    if (first) return this.prepare(cx);
+    cx.spawn(async (cx) => { // new copies once the window holds still
+      await cx.sleep(200);
+      if (mine !== this.sizing) return;
+      this.made.clear();
+      this.prepare(cx);
+    });
   }
 
   // As a PNG, which is what other apps paste.
@@ -187,7 +194,7 @@ export default class ImageView extends View {
       .map((el) => Object.entries(KEYS).reduce((out, [key, act]) => out.on_action(`image-view-${key}`, (_e, cx) => act(this, cx)), el))
       .child(h_flex().w_full().h(42).flex_none().px(8).pl(16).gap(4).items_center().text_size(12.5)
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(/^[0-9a-f]{16,}\./.test(name) ? "Image" : name))
-        .when(images.length > 1, (el) => el.child(div().px(8).text_color(t.dim).child(`${this.index + 1} / ${images.length}`)))
+        .when(images.length > 1, (el) => el.child(div().px(8).text_color(t.muted).child(`${this.index + 1} / ${images.length}`)))
         .child(button("smaller", "minus", "Zoom out (-)", (_e, cx) => this.zoomTo(this.zoom / STEP, cx)))
         .child(press("fit", "Fit (0)", (_e, cx) => this.zoomTo(1, cx), div().w(44).text_center().text_color(t.muted).child(this.zoom === 1 ? "Fit" : `${this.zoom.toFixed(this.zoom < 1 ? 2 : 1)}×`)))
         .child(button("larger", "plus", "Zoom in (+)", (_e, cx) => this.zoomTo(this.zoom * STEP, cx)))

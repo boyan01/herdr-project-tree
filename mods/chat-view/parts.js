@@ -21,17 +21,19 @@ function fenced(code, lang) {
 const codeBlock = (id, code, lang) =>
   div().w_full().text_size(12).child(TextView.markdown(id, fenced(clip(code), lang)).selectable(true));
 
-function diff(t, id, before, after) {
-  const lines = lineDiff(before ?? "", after ?? "");
+const diff = (t, id, before, after) => changes(t, id, lineDiff(before ?? "", after ?? ""));
+const patch = (t, id, text) => changes(t, id, text.split("\n").map((l) => (/^[-+]/.test(l) ? { op: l[0], text: l.slice(1) } : { op: " ", text: l.replace(/^ /, "") })));
+
+function changes(t, id, lines) {
   const ink = { "-": t.ansi1, "+": t.ansi2, " ": t.muted };
   return v_flex().id(id).w_full().rounded(8).border_1().border_color(t.border).overflow_hidden().py(4)
     .font_family(mono()).text_size(11.5).children(
       lines.slice(0, MAX_LINES).map((l, i) =>
         h_flex().id(`${id}-${i}`).w_full().px(8).gap(8).items_start()
-          .when(l.op !== " ", (el) => el.bg(ink[l.op] + "1c"))
+          .when(l.op !== " ", (el) => el.bg(/** @type {any} */ (ink[l.op] + "1c")))
           .child(div().w(8).flex_none().text_color(ink[l.op]).child(l.op))
           .child(div().flex_1().min_w(0).text_color(l.op === " " ? t.muted : t.foreground).child(l.text || " "))))
-    .when(lines.length > MAX_LINES, (el) => el.child(div().px(8).text_color(t.dim).child(`… ${lines.length - MAX_LINES} more lines`)));
+    .when(lines.length > MAX_LINES, (el) => el.child(div().px(8).text_color(t.muted).child(`… ${lines.length - MAX_LINES} more lines`)));
 }
 
 export function todoList(t, id, todos, working) {
@@ -49,6 +51,7 @@ export function toolDetail(t, id, tool) {
   const input = tool.input ?? {}, path = input.file_path ?? input.path;
   const body = v_flex().w_full().gap(6);
   if (typeof input.command === "string") body.child(codeBlock(`${id}-cmd`, input.command, "bash"));
+  else if (typeof input.input === "string") body.child(/^\*\*\* \w+ File: /m.test(input.input) ? patch(t, `${id}-patch`, input.input) : codeBlock(`${id}-in`, input.input, "js"));
   else if (tool.name === "Edit") body.child(diff(t, `${id}-diff`, input.old_string, input.new_string));
   else if (tool.name === "MultiEdit") body.children((input.edits ?? []).map((e, i) => diff(t, `${id}-diff${i}`, e.old_string, e.new_string)));
   else if (tool.name === "Write") body.child(codeBlock(`${id}-file`, input.content ?? "", /\.(\w+)$/.exec(path ?? "")?.[1] ?? "text"));
@@ -56,10 +59,10 @@ export function toolDetail(t, id, tool) {
   else {
     body.children(Object.entries(input).filter(([, v]) => v !== null && v !== "" && v !== tool.summary).map(([k, v]) =>
       h_flex().id(`${id}-in-${k}`).w_full().gap(10).items_start().text_size(12)
-        .child(div().w(80).flex_none().truncate().text_color(t.dim).child(k))
+        .child(div().w(80).flex_none().truncate().text_color(t.muted).child(k))
         .child(div().flex_1().min_w(0).font_family(mono()).text_size(11.5).text_color(t.muted).child(clip(typeof v === "string" ? v : JSON.stringify(v), 2000)))));
   }
-  if (path && path !== tool.summary) body.child(div().font_family(mono()).text_size(11).text_color(t.dim).child(path));
+  if (path && path !== tool.summary) body.child(div().font_family(mono()).text_size(11).text_color(t.muted).child(path));
   if (tool.result) {
     body.child(div().id(`${id}-result`).w_full().max_h(260).overflow_y_scrollbar().rounded(8).bg(t.surface).px(10).py(8)
       .font_family(mono()).text_size(11.5).text_color(tool.is_error ? t.blocked : t.muted).child(clip(tool.result)));

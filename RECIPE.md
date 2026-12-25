@@ -31,7 +31,7 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   Open, it lists sessions (24px rows, 22px indent): agent icon, title in `muted`, age
   (`now`, `5m`, `3h`, `2d`) in 11px `dim`; 15 per page, then "More…".
 - **Top bar** (42px, `chrome`, bottom border): the focused pane's icon, name (medium weight,
-  max 260px), folder with `~` for home, status (spinner / "Needs you" chip / done dot). Right:
+  max 420px; an agent's is the label its row has in the tree), folder with `~` for home, status (spinner / "Needs you" chip / done dot). Right:
   `+` (new-menu popup), "VS Code" (code icon, opens the pane's folder), "Chat" (toggles between
   the terminal TUI and native GUI chat view for agent panes), Files and Changes toggles.
 - **Main**: a `stack` (`main-stack`) switching between the active tab's terminal panes (`main`:
@@ -39,7 +39,8 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   (`main-chat`, laid out after [alma](https://github.com/yetone/alma)'s herdr chat): a 780px
   column of the person's messages in bubbles on the right, replies as plain Markdown, and each
   run of thinking and tool calls folded to one line ("Ran 2 commands, edited 1 file 12s"; open,
-  every call with its command, diff and result; the last 4 show while the agent works). Pictures
+  every call with its command, diff and result; the last 4 show while the agent works). A message of the person's longer than about 12 lines
+  is cut, with "Show all". Pictures
   always show, those a tool read under its folded line and those a message names by path with
   the message; a click opens them large (`mods/image-view`: click, pinch, mouse wheel or +/- zoom, drag
   moves, arrow keys page, Cmd+C copies). Small ones are copies scaled with `sips` (`scaled.sh`). A
@@ -105,15 +106,15 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   icons are Lucide's.
 - `mods/image-view` (new): the dialog `mods/chat-view` opens a picture in.
 - `tests/test_parsers.py`: agent detection and viewport reply matching
-  (`python3 -m unittest discover -s tests -v`). `tests/turns.test.js`: how the chat groups a
-  session (`bun test tests`).
+  `tests/turns.test.js`: how the chat groups a session. `tests/check.sh` runs both, checks the
+  JS against Herdr's type declarations, and loads each mod, all outside the open window.
 
 ## Watch out
 
 - It reads every agent's private session files: formats change between versions, and a
   change shows up as rows falling back to the program's name, not as an error.
 - pi and Codex sessions started fresh (not resumed) are matched by "newest file in that folder
-  since the process started": two of them started in one folder can swap titles or answers.
+  since the process started" (sub-agents' files aside): two of them started in one folder can swap titles or answers.
   Claude Code and agy are matched exactly.
 - Copy reply is macOS only (`pbcopy`).
 - `status-bar` runs `mods/space-tree/reply.py`: renaming `space-tree` breaks Copy reply.
@@ -124,7 +125,7 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
 
 ## Done when
 
-- `herdr-app check mods/space-tree`, `mods/top-bar` and `mods/status-bar` pass, and
+- `tests/check.sh` passes, and
   `layout.switch {"name":"tree"}` shows the tree with no errors in `herdr-app status`.
 - Clicking a project name folds it without switching space; clicking a row focuses that pane.
 - A running Claude Code row shows its session title, not "Claude Code".

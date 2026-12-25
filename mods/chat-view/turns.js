@@ -3,7 +3,7 @@
 // The rules are those of alma's herdr chat (desktop-native/internal/app/hdc_items.go).
 
 const KINDS = {
-  command: ["bash", "bashoutput", "shell", "exec_command", "local_shell", "run_command", "terminal"],
+  command: ["bash", "bashoutput", "shell", "exec", "exec_command", "local_shell", "run_command", "terminal"],
   edit: ["edit", "multiedit", "write", "notebookedit", "apply_patch", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"],
   read: ["read", "view", "read_file", "view_file", "view_file_outline", "view_code_item", "list_dir"],
   search: ["grep", "glob", "ls", "find", "search", "grep_search", "find_by_name", "search_files", "ripgrep"],
@@ -43,22 +43,51 @@ const oneLine = (s, max) => {
   return line.length > max ? line.slice(0, max) + "…" : line;
 };
 
+/** The files a Codex patch touches. */
+const patched = (tool) => [...(tool.input?.input ?? "").matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map((m) => m[1].trim());
+
+/** One line on what a call does. Codex's `exec` is a script: the command in it says most. */
+export function toolSummary(tool) {
+  if (tool.summary) return tool.summary.split("\n")[0];
+  const script = tool.input?.input;
+  if (typeof script !== "string") return "";
+  if (toolKind(tool.name) === "edit") return patched(tool).join(", ");
+  const code = script.replace(/^\s*\/\/.*\n/, "");
+  const said = /\bcmd["']?\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])+)\1/s.exec(code)?.[2] ?? /`((?:\\.|[^`\\])+)`/s.exec(code)?.[1] ?? code;
+  return oneLine(said.trim().split(/\n|\\n/)[0], 200);
+}
+
+/** The first `most` lines or so of a long text, as they wrap in a bubble; null when it is short. */
+export function shorten(text, most = 12) {
+  let line = 0, column = 0, i = 0, cut = 0;
+  for (const c of text) {
+    const wide = c > "\u2e7f" ? 2 : 1;
+    if (c === "\n" || column + wide > 100) line++, column = 0;
+    if (c !== "\n") column += wide;
+    if (line >= most && !cut) cut = i;
+    if (line >= most + 4) return text.slice(0, cut).trimEnd() + "…"; // a few lines more aren't worth a click
+    i += c.length;
+  }
+  return null;
+}
+
 /** "Ran 4 commands, edited 2 files". */
 export function stepsSummary(tools) {
   const counts = {}, files = new Set(), others = [];
   for (const t of tools) {
     const k = toolKind(t.name);
     if (k === "edit") {
-      const path = t.input?.file_path ?? t.input?.path;
-      if (path && files.has(path)) continue;
-      if (path) files.add(path);
+      const paths = [t.input?.file_path ?? t.input?.path ?? patched(t)].flat(), fresh = paths.filter((p) => !files.has(p));
+      fresh.forEach((p) => files.add(p));
+      counts[k] = (counts[k] ?? 0) + (paths.length ? fresh.length : 1);
+      continue;
     }
     if (k === "other") others.push(t);
     counts[k] = (counts[k] ?? 0) + 1;
   }
   const other = () => {
     const names = new Set(others.map((t) => toolName(t.name)));
-    if (others.length === 1) return oneLine(others[0].summary ?? "", 56) || toolName(others[0].name);
+    if (others.length === 1) return [toolName(others[0].name), oneLine(others[0].summary ?? "", 56)].filter(Boolean).join(": ");
     return names.size === 1 ? `${[...names][0]} ×${others.length}` : WORDS.other(others.length);
   };
   return capital(Object.keys(WORDS).filter((k) => counts[k]).map((k) => (k === "other" ? other() : WORDS[k](counts[k]))).join(", "));
@@ -150,10 +179,11 @@ export const sender = (text) => /^\s*<hc from="([^"]*)"/.exec(text ?? "")?.[1] ?
 
 /** Paths of image files a message names, code blocks aside. */
 export const imagePaths = (text) =>
-  [...new Set((text ?? "").replace(/^(`{3,}|~{3,})[\s\S]*?^\1/gm, "").match(/(?<![\w:/.])(?:~|\/[^\s`"'<>()|:*\/]+)\/[^\s`"'<>()|:*]*\.(?:png|jpe?g|gif|webp)\b/gi) ?? [])];
+  [...new Set((text ?? "").replace(/^(`{3,}|~{3,})[\s\S]*?^\1/gm, "").match(/(?<![\w:/.])(?:~|\/[^\s`"'<>()|:*，。；：、！？（）【】「」“”\/]+)\/[^\s`"'<>()|:*，。；：、！？（）【】「」“”]*\.(?:png|jpe?g|gif|webp)\b/gi) ?? [])];
 
-/** Markdown the way this app draws it best: a language on a fence only adds an empty line. */
-export const plainFences = (text) => text.replace(/^(\s*(?:`{3,}|~{3,}))[^\n`]+$/gm, "$1");
+/** Markdown the way this app draws it best: a language on a fence only adds an empty line, and
+ *  a <br> in a table shows as written. */
+export const plainFences = (text) => text.replace(/^(\s*(?:`{3,}|~{3,}))[^\n`]+$/gm, "$1").replace(/^\|.*<br.*$/gim, (row) => row.replace(/<br\s*\/?>/gi, " "));
 
 /** The lines of a change: {op: " " | "-" | "+", text}. */
 export function lineDiff(before, after) {

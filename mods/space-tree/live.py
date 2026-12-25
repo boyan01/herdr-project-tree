@@ -19,7 +19,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sessions import HOME, claude_title, first_line, scan, text_of  # noqa: E402
+from sessions import HOME, claude_title, codex_meta, first_line, scan, text_of  # noqa: E402
 
 
 def foreground(address):
@@ -56,10 +56,10 @@ def claude_session(fg):
     return (os.path.join(folder, f"{sid}.jsonl") if sid else None), info
 
 
-def newest_since(files, fg):
+def newest_since(files, fg, wanted=lambda p: True):
     since = started(fg.get("pid"))
     recent = [p for p in files if since and os.path.getmtime(p) >= since - 5]
-    return max(recent, key=os.path.getmtime, default=None)
+    return next(filter(wanted, sorted(recent, key=os.path.getmtime, reverse=True)), None)
 
 
 def arg_after(argv, flag):
@@ -79,11 +79,7 @@ def codex_session(fg):
     want = next((a for a in argv[2:] if re.fullmatch(r"[0-9a-f-]{36}", a)), None) if "resume" in argv else None
     if want:
         return next((p for p in files if want in os.path.basename(p)), None)
-    # Only the newest few can have been written since the process started.
-    files = sorted(files, key=os.path.getmtime)[-20:]
-    cwd = fg.get("cwd")
-    mine = [p for p in files if (scan(p, lambda o: o.get("payload") if o.get("type") == "session_meta" else None, 1) or {}).get("cwd") == cwd]
-    return newest_since(mine, fg)
+    return newest_since(files, fg, lambda p: (codex_meta(p) or {}).get("cwd") == fg.get("cwd"))
 
 
 AGY = os.path.join(HOME, ".gemini/antigravity-cli")

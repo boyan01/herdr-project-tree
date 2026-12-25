@@ -89,6 +89,13 @@ def pi(cwd):
             yield {"agent": "pi", "id": meta["id"], "cwd": cwd, "title": title, "at": int(os.path.getmtime(path) * 1000)}
 
 
+def codex_meta(path):
+    """What a Codex session file says of itself; None for a sub-agent's, which nobody talks to."""
+    meta = scan(path, lambda o: o.get("payload") if o.get("type") == "session_meta" else None, 1)
+    source = (meta or {}).get("source")
+    return None if isinstance(source, dict) and "subagent" in source else meta
+
+
 def codex(cwds):
     names = {}
     try:
@@ -103,7 +110,7 @@ def codex(cwds):
     except OSError:
         pass
     for path in glob.glob(os.path.join(HOME, ".codex/sessions/*/*/*/*.jsonl")):
-        meta = scan(path, lambda o: o.get("payload") if o.get("type") == "session_meta" else None, 1)
+        meta = codex_meta(path)
         if not meta or meta.get("cwd") not in cwds:
             continue
         def pick(o):

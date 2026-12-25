@@ -72,16 +72,16 @@ export default class TopBar extends View {
       .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run(command.name, { ...command.args, pane: p.pane }); })
       .child(svg(`mods/pane/${icon}.svg`).size(14));
     const prog = p?.program;
-    const name = p ? p.name || ((prog?.agent || prog?.shell) && prog.name) || p.title || prog?.name || "shell" : "";
+    const name = p ? p.name || (prog?.agent && shared("agent.titles")?.[p.terminal]) || ((prog?.agent || prog?.shell) && prog.name) || p.title || prog?.name || "shell" : "";
     const st = p?.status;
     const info = h_flex().id("pane-info").flex_1().min_w(0).h_full().gap(8).items_center().text_size(12.8)
       .on_hover((on, cx) => { this.hovered = on; cx.notify(); })
       .when(Boolean(p), el => el
         .when(Boolean(prog?.icon), el => el.child(prog.tint ? svg(prog.icon).size(15).flex_none().text_color(t.muted) : image(prog.icon).size(15).flex_none()))
-        .child(div().flex_none().max_w(260).truncate().font_medium().text_color(t.foreground).child(tab?.zoomed ? `${name} Z` : name))
-        .child(div().flex_initial().min_w(0).truncate().text_color(t.dim).child(folder(p.cwd)))
+        .child(div().flex_initial().min_w(80).max_w(420).truncate().font_medium().text_color(t.foreground).child(tab?.zoomed ? `${name} Z` : name))
+        .child(div().flex_initial().min_w(0).truncate().text_color(t.muted).child(folder(p.cwd)))
         .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
+        .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(/** @type {any} */ (t.blocked + "26")).text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
         .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
         .child(div().flex_1())
         .when(this.hovered && Boolean(p.terminal), el => el

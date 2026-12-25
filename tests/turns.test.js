@@ -1,6 +1,6 @@
 // bun test tests/turns.test.js
 import { expect, test } from "bun:test";
-import { elapsed, lineDiff, merge, modelName, rows, sender, stepsSummary, userText } from "../mods/chat-view/turns.js";
+import { elapsed, imagePaths, lineDiff, merge, modelName, rows, sender, shorten, stepsSummary, toolSummary, userText } from "../mods/chat-view/turns.js";
 
 const time = (s) => new Date(1.7e12 + s * 1000).toISOString();
 const tool = (id, name, s, extra = {}) => ({ id, kind: "tool", time: time(s), tool: { id, name, done: true, input: {}, ...extra } });
@@ -56,4 +56,24 @@ test("a message another agent sent", () => {
   const text = '<hc from="t7">look at\nthis</hc>';
   expect([userText(text), sender(text)]).toEqual(["look at\nthis", "t7"]);
   expect([userText("a <hc> tag"), sender("a <hc> tag")]).toEqual(["a <hc> tag", null]);
+});
+
+test("a picture's path ends at Chinese punctuation", () => {
+  expect(imagePaths("/tmp/截图.png，和/tmp/b.png。见（~/c/d.jpg）")).toEqual(["/tmp/截图.png", "/tmp/b.png", "~/c/d.jpg"]);
+});
+
+test("Codex scripts and patches say what they do", () => {
+  const exec = (input) => toolSummary({ name: "exec", input: { input } });
+  expect(exec("// @exec: {}\nawait eval(load('r'))(`git status\nls`)")).toBe("git status");
+  expect(exec('await tools.exec_command({"cmd":"rg -n \'x\' src","workdir":"/"})')).toBe("rg -n 'x' src");
+  expect(exec("text(1)")).toBe("text(1)");
+  const patch = { name: "apply_patch", input: { input: "*** Begin Patch\n*** Update File: a.md\n+x\n*** Add File: b.md\n" } };
+  expect(toolSummary(patch)).toBe("a.md, b.md");
+  expect(stepsSummary([patch, patch, { name: "exec", input: {} }])).toBe("Ran 1 command, edited 2 files");
+});
+
+test("only a really long message is cut", () => {
+  expect(shorten("一行\n".repeat(14))).toBe(null);
+  expect(shorten("line\n".repeat(40))).toBe("line\n".repeat(12).trimEnd() + "…");
+  expect(shorten("字".repeat(5000)).length).toBe(601);
 });

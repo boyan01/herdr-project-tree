@@ -7,8 +7,9 @@ const dir = () => `${appHome()}/mods/chat-view`;
 const FORMATS = new Set(["claude", "codex", "pi", "agy"]);
 
 async function json(command, args, timeout) {
-  const r = await exec(command, args, { timeout }).catch((e) => {
-    throw command.endsWith("/chat-helper") ? new Error(`Chat's session reader isn't built yet. Run ${dir()}/build.sh (it needs Go).`) : e;
+  const r = await exec(command, args, { timeout }).catch(async (e) => {
+    const missing = command.endsWith("/chat-helper") && (await exec("test", ["-x", command])).code !== 0;
+    throw missing ? new Error(`Chat's session reader isn't built yet. Run ${dir()}/build.sh (it needs Go).`) : e;
   });
   if (r.code !== 0) throw new Error(r.stderr.trim().split("\n").pop() || `${command} exited with ${r.code}`);
   const out = JSON.parse(r.stdout);
@@ -27,6 +28,7 @@ export async function locate(terminal) {
   return s.agent && FORMATS.has(s.agent) ? s : { agent: s.agent, path: null };
 }
 
+/** @param {any} session @param {{limit?: number, before?: number, since?: number, size?: number, wait?: number}} [page] */
 export function read(session, { limit = 60, before, since, size, wait } = {}) {
   const args = [session.agent, session.path, "-limit", String(limit)];
   if (before !== undefined) args.push("-before", String(before));

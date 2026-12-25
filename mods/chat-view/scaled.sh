@@ -5,7 +5,7 @@
 # scrolls. Copies are kept in ~/Library/Caches/herdr-chat-view, which .pictures links to.
 set -e # full paths: GNU versions of these may come first
 cache="$HOME/Library/Caches/herdr-chat-view" shown=mods/chat-view/.pictures tall=$(($2 * 2))
-size=$(/usr/bin/sips -g pixelWidth -g pixelHeight "$1" | awk '/pixel/ { printf "%s ", $2 }')
+size=$(/usr/bin/sips -g pixelWidth -g pixelHeight "$1" | awk '/^ *pixel(Width|Height):/ { printf "%s ", $2 }')
 [ -n "$size" ]
 key=$(printf %s "$1" | /sbin/md5 -q)-$(/usr/bin/stat -Lf %m "$1")
 if [ "$(echo "$size" | cut -d' ' -f2)" -gt "$tall" ]; then

@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "mods", "space-tree"))
@@ -33,6 +34,20 @@ class AgentDetectionTests(unittest.TestCase):
 
     def test_claude_by_process_name_without_argv(self):
         self.assertEqual(live.agent_of({"name": "claude"}), "claude")
+
+
+class CodexSessionTests(unittest.TestCase):
+    def test_newest_file_of_a_subagent_is_passed_over(self):
+        def session(source):
+            return write_jsonl([{"type": "session_meta", "payload": {"id": "x", "cwd": "/w", "source": source}}])
+        main, sub = session("cli"), session({"subagent": {"thread_spawn": {}}})
+        self.addCleanup(os.unlink, main)
+        self.addCleanup(os.unlink, sub)
+        os.utime(main, (1000, 1000))
+        os.utime(sub, (2000, 2000))
+        with mock.patch.object(live.glob, "glob", return_value=[main, sub]), mock.patch.object(live, "started", return_value=500):
+            self.assertEqual(live.codex_session({"pid": 1, "cwd": "/w"}), main)
+            self.assertIsNone(live.codex_session({"pid": 1, "cwd": "/other"}))
 
 
 class ReplyTests(unittest.TestCase):

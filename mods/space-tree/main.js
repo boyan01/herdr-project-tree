@@ -9,7 +9,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, terminals, focused, run, theme, shared, openOverlay, setAgentOrder, layout, exec, appHome, window } from "herdr";
+import { spaces, panes, terminals, focused, run, theme, shared, setShared, openOverlay, setAgentOrder, layout, exec, appHome, window } from "herdr";
 
 const ICON = (name) => `mods/workspace-chrome/${name}.svg`;
 // How each agent resumes a session, and its icon from the app's program table.
@@ -91,6 +91,10 @@ export default class SpaceTree extends View {
       try {
         const r = await exec("python3", ["-I", `${appHome()}/mods/space-tree/live.py`, ...live.map((p) => p.terminal)]);
         if (r.code === 0) this.titles = JSON.parse(r.stdout);
+        // For the top bar, which can't import label().
+        const tabs = new Map(spaces().flatMap((s) => s.tabs).map((x) => [x.id, x]));
+        const names = Object.fromEntries(panes().filter((p) => p.terminal && p.program?.agent && tabs.has(p.tab)).map((p) => [p.terminal, label(tabs.get(p.tab), p, this.titles[p.terminal])]));
+        if (JSON.stringify(names) !== JSON.stringify(shared("agent.titles"))) setShared("agent.titles", names);
       } catch {}
       this.titlesBusy = false;
       cx.notify();
@@ -105,7 +109,7 @@ export default class SpaceTree extends View {
 
   status(t, s) {
     if (s === "working") return svg(ICON("spinner")).size(12).mx(1).flex_none().text_color(t.working).spin(900);
-    if (s === "blocked") return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
+    if (s === "blocked") return div().size(14).flex_none().rounded(4).bg(/** @type {any} */ (t.blocked + "26")).text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     if (s === "done") return div().size(7).mx(3).flex_none().rounded(4).bg(t.done);
     if (s === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
     return div().size(7).mx(3).flex_none();
