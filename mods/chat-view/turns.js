@@ -1,0 +1,183 @@
+// What the chat shows of a session's items: runs of steps folded to a line, how
+// long a turn took, the words for a tool. Pure functions, tested in tests/turns.test.js.
+// The rules are those of alma's herdr chat (desktop-native/internal/app/hdc_items.go).
+
+const KINDS = {
+  command: ["bash", "bashoutput", "shell", "exec_command", "local_shell", "run_command", "terminal"],
+  edit: ["edit", "multiedit", "write", "notebookedit", "apply_patch", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"],
+  read: ["read", "view", "read_file", "view_file", "view_file_outline", "view_code_item", "list_dir"],
+  search: ["grep", "glob", "ls", "find", "search", "grep_search", "find_by_name", "search_files", "ripgrep"],
+  web: ["webfetch", "websearch", "web_search", "search_web", "read_url_content", "fetch_url"],
+  agent: ["task", "agent", "invoke_subagent", "subagent"],
+};
+const KIND_OF = new Map(Object.entries(KINDS).flatMap(([k, names]) => names.map((n) => [n, k])));
+const WORDS = {
+  command: (n) => `ran ${n} command${n > 1 ? "s" : ""}`,
+  edit: (n) => `edited ${n} file${n > 1 ? "s" : ""}`,
+  read: (n) => `read ${n} file${n > 1 ? "s" : ""}`,
+  search: (n) => (n > 1 ? `searched ${n} times` : "searched once"),
+  web: (n) => `looked up ${n} page${n > 1 ? "s" : ""}`,
+  agent: (n) => `ran ${n} subagent${n > 1 ? "s" : ""}`,
+  other: (n) => `${n} other step${n > 1 ? "s" : ""}`,
+};
+const ICONS = { command: "terminal", edit: "pencil", read: "file-text", search: "search", web: "globe", agent: "users" };
+
+const plain = (name) => name.replace(/^(default_api:|functions\.|mcp_tools_)/, "");
+export const toolKind = (name) => KIND_OF.get(plain(name).toLowerCase()) ?? "other";
+export const isTodo = (name) => ["TodoWrite", "todo_write", "todowrite", "update_plan", "update_steps"].includes(name);
+
+export function toolIcon(name) {
+  if (isTodo(name)) return "list-checks";
+  if (name.startsWith("mcp__")) return "puzzle";
+  return ICONS[toolKind(name)] ?? "wrench";
+}
+
+export function toolName(name) {
+  const s = plain(name).replace(/^mcp__.+?__/, "").replace(/[_-]+/g, " ").trim();
+  return s ? s[0].toUpperCase() + s.slice(1) : name;
+}
+
+const capital = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+const oneLine = (s, max) => {
+  const line = s.split(/\s+/).join(" ").trim();
+  return line.length > max ? line.slice(0, max) + "…" : line;
+};
+
+/** "Ran 4 commands, edited 2 files". */
+export function stepsSummary(tools) {
+  const counts = {}, files = new Set(), others = [];
+  for (const t of tools) {
+    const k = toolKind(t.name);
+    if (k === "edit") {
+      const path = t.input?.file_path ?? t.input?.path;
+      if (path && files.has(path)) continue;
+      if (path) files.add(path);
+    }
+    if (k === "other") others.push(t);
+    counts[k] = (counts[k] ?? 0) + 1;
+  }
+  const other = () => {
+    const names = new Set(others.map((t) => toolName(t.name)));
+    if (others.length === 1) return oneLine(others[0].summary ?? "", 56) || toolName(others[0].name);
+    return names.size === 1 ? `${[...names][0]} ×${others.length}` : WORDS.other(others.length);
+  };
+  return capital(Object.keys(WORDS).filter((k) => counts[k]).map((k) => (k === "other" ? other() : WORDS[k](counts[k]))).join(", "));
+}
+
+export function elapsed(seconds) {
+  const s = Math.max(0, Math.round(seconds)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  const pad = (n) => String(n).padStart(2, "0");
+  if (h) return `${h}h ${pad(m)}m`;
+  return m ? `${m}m ${pad(s % 60)}s` : `${s}s`;
+}
+
+const at = (it) => (it?.time ? Date.parse(it.time) : NaN);
+export const isAsk = (it) => it.tool?.name === "AskUserQuestion";
+// A subagent and a question to the person stand on lines of their own.
+const isStep = (it) => it.kind === "thinking" || (it.kind === "tool" && toolKind(it.tool.name) !== "agent" && !isAsk(it));
+
+/**
+ * The chat's rows: {type: "steps", id, items, tools, seconds} for a run of thinking and
+ * tool calls, {type: "item", id, item} for the rest, and {type: "end", id, text, time, seconds}
+ * under the last reply of each finished turn.
+ */
+export function rows(items, working) {
+  const out = [];
+  let run = null, turnStart = NaN, last = NaN, before = NaN, texts = [], reply = null;
+  const closeRun = (next) => {
+    if (!run) return;
+    const end = next?.kind === "assistant" && at(next) ? at(next) : last;
+    const seconds = (end - before) / 1000;
+    run.seconds = seconds >= 1 && seconds < 12 * 3600 ? seconds : 0;
+    run = null;
+  };
+  const closeTurn = () => {
+    if (reply) out.push({ type: "end", id: `end-${reply.id}`, text: texts.join("\n\n"), time: at(reply), seconds: (last - turnStart) / 1000 || 0 });
+    texts = [];
+    reply = null;
+  };
+  for (const it of items) {
+    if (isStep(it)) {
+      if (!run) {
+        run = { type: "steps", id: `steps-${it.id}`, items: [], tools: [], seconds: 0 };
+        before = last;
+        out.push(run);
+      }
+      run.items.push(it);
+      if (it.tool) run.tools.push(it.tool);
+    } else {
+      closeRun(it);
+      if (it.kind === "user") {
+        closeTurn();
+        turnStart = at(it);
+      }
+      out.push({ type: "item", id: it.id, item: it });
+      if (it.kind === "assistant" && it.text?.trim()) {
+        texts.push(it.text);
+        reply = it;
+      }
+    }
+    if (at(it)) last = at(it);
+  }
+  closeRun(null);
+  if (!working) closeTurn();
+  return out;
+}
+
+/** When the turn under way began, ms since the epoch; null when unknown. */
+export function turnStart(items) {
+  for (let i = items.length - 1; i >= 0; i--) if (items[i].kind === "user" && !items[i].queued) return at(items[i]) || null;
+  return null;
+}
+
+/** `fresh` put over `items` by id, new ones at the end. */
+export function merge(items, fresh) {
+  const out = items.slice(), index = new Map(out.map((it, i) => [it.id, i]));
+  for (const it of fresh) {
+    if (index.has(it.id)) out[index.get(it.id)] = it;
+    else {
+      index.set(it.id, out.length);
+      out.push(it);
+    }
+  }
+  return out;
+}
+
+export const userText = (text) => (text ?? "").replace(/<\/?pasted_content[^>]*>/g, "").replace(/^\s*<hc from="[^"]*"[^>]*>([\s\S]*)<\/hc>\s*$/, "$1").trim();
+
+/** The terminal whose agent sent this message with `hc send`; null for the person's own. */
+export const sender = (text) => /^\s*<hc from="([^"]*)"/.exec(text ?? "")?.[1] ?? null;
+
+/** The lines of a change: {op: " " | "-" | "+", text}. */
+export function lineDiff(before, after) {
+  const a = before ? before.split("\n") : [], b = after ? after.split("\n") : [];
+  let s = 0, e = 0;
+  while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  while (e < a.length - s && e < b.length - s && a[a.length - 1 - e] === b[b.length - 1 - e]) e++;
+  const x = a.slice(s, a.length - e), y = b.slice(s, b.length - e), mid = [];
+  if (x.length * y.length > 250000) {
+    mid.push(...x.map((text) => ({ op: "-", text })), ...y.map((text) => ({ op: "+", text })));
+  } else {
+    const w = y.length + 1, lcs = new Uint32Array((x.length + 1) * w);
+    for (let i = x.length - 1; i >= 0; i--)
+      for (let j = y.length - 1; j >= 0; j--)
+        lcs[i * w + j] = x[i] === y[j] ? lcs[(i + 1) * w + j + 1] + 1 : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+    let i = 0, j = 0;
+    while (i < x.length || j < y.length) {
+      if (i < x.length && j < y.length && x[i] === y[j]) mid.push({ op: " ", text: x[i++] }), j++;
+      else if (i < x.length && (j === y.length || lcs[(i + 1) * w + j] >= lcs[i * w + j + 1])) mid.push({ op: "-", text: x[i++] });
+      else mid.push({ op: "+", text: y[j++] });
+    }
+  }
+  const same = (text) => ({ op: " ", text });
+  return [...a.slice(Math.max(0, s - 3), s).map(same), ...mid, ...a.slice(a.length - e, a.length - e + 3).map(same)];
+}
+
+/** "claude-opus-5-6[1m]" (with any gateway prefix) reads "Opus 5.6 (1M)". */
+export function modelName(model) {
+  const id = (model ?? "").split("/").pop();
+  const m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/i.exec(id);
+  return m ? `${capital(m[1])} ${m[2]}${m[3] ? "." + m[3] : ""}${m[4] ? " (1M)" : ""}` : id;
+}
+
+export const tokens = (n) => (n < 1000 ? `${n}` : n < 1e6 ? `${Math.round(n / 1000)}k` : `${(n / 1e6).toFixed(1)}M`);

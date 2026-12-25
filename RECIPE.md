@@ -36,9 +36,14 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   the terminal TUI and native GUI chat view for agent panes), Files and Changes toggles.
 - **Main**: a `stack` (`main-stack`) switching between the active tab's terminal panes (`main`:
   10px radius, 1px `border`, `accent` when focused, 8px gap; no per-pane header) and `mods/chat-view`
-  (`main-chat`: native GPUI Markdown chat timeline, collapsible tool call summaries, bottom
-  multi-line composer sending via `hc send` / `hc interrupt`, and quick approval actions when
-  `blocked`). The underlying terminal process stays alive across switches.
+  (`main-chat`, laid out after [alma](https://github.com/yetone/alma)'s herdr chat): a 780px
+  column of the person's messages in bubbles on the right, replies as plain Markdown, and each
+  run of thinking and tool calls folded to one line ("Ran 2 commands, edited 1 file 12s"; open,
+  every call with its command, diff and result; the last 4 show while the agent works). A
+  finished turn ends with Copy, the time and "Worked for …". Above the composer: open tasks,
+  what the agent is doing now with Stop, and, when it is `blocked`, its question with the
+  choices to click. The composer takes files and pasted images, Enter sends, "/" lists commands
+  and skills. The terminal stays alive across switches.
 - **Status bar** (28px): machine, branch, agent count and how many need you; on the right
   "Copy reply" (when the focused pane runs an agent) and the command palette hint.
 
@@ -91,11 +96,13 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   and the pane info and VS Code button added (`code.svg` is Lucide's code icon); uses the shipped `pane`, `files`, `changes`, `new-menu` art.
 - `mods/status-bar`: a clone of the shipped `workspace-status` plus the Copy reply button;
   `copy.svg` is Lucide's copy icon.
-- `mods/chat-view` (new): native GPUI chat view (`TextView.markdown`, `TextareaState`,
-  `cx.write_to_clipboard`) behind a pluggable adapter boundary (`adapter.js` + `transcript.py`)
-  so future streaming backends (e.g. `codex app-server`) can slot in without changing the UI.
-- `tests/test_parsers.py`: sanitized offline unit tests for all four transcript parsers and
-  viewport reply matching (`python3 -m unittest discover -s tests -v`).
+- `mods/chat-view` (new): session files are read by `bin/chat-helper`, built from `helper/` with
+  `build.sh`. `helper/internal` and `prompt.js` (the question on the agent's screen) are copied
+  from alma at 3ab07d1, MIT, see `LICENSE-alma`; they are maintained here, not synced. The
+  icons are Lucide's.
+- `tests/test_parsers.py`: agent detection and viewport reply matching
+  (`python3 -m unittest discover -s tests -v`). `tests/turns.test.js`: how the chat groups a
+  session (`bun test tests`).
 
 ## Watch out
 

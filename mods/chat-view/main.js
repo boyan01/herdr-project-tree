@@ -1,16 +1,21 @@
-// Native GPUI chat view for running coding agents (Claude Code, Codex, pi, agy).
-// Shares `main-stack` with the real terminal pane so switching TUI <-> GUI keeps
-// the underlying process alive and syncs scroll position from the TUI viewport.
-
-import { View, div, svg } from "gpui-kit";
+// The Chat view: the shown terminal's agent as a conversation, beside its TUI in
+// `main-stack`. Laid out after alma's herdr chat (https://github.com/yetone/alma).
+// source.js reads and acts, turns.js groups, prompt.js reads the question on screen,
+// parts.js draws the small things; this file holds the state and the page.
+import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, run, theme, layout, window, checking, notify } from "herdr";
-import { createTranscriptAdapter } from "./adapter.js";
+import { spaces, panes, focused, run, theme, layout, window, checking, notify, home, pickFiles } from "herdr";
+import * as source from "./source.js";
+import { parsePrompt, samePrompt, isSameQuestion, isFreeText, rowOfOption, stepsTo, moveKeys } from "./prompt.js";
+import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, elapsed, modelName, tokens, turnStart, userText, sender, isAsk } from "./turns.js";
+import { icon, spinner, mono, toolDetail, todoList, picture } from "./parts.js";
 
-const POLL_MS = 1200;
-const SESSION_RECHECK_MS = 15000;
-const MAX_W = 760;
-const PAGE_ITEMS = 30;
+const WIDTH = 780;
+const PAGE = 60;
+const LIVE_TAIL = 4;
+const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
+const IMAGE_ROUTE = "/api/herdr/image/"; // how chat-helper names a session's own pictures
+const NAMES = { claude: "Claude", codex: "Codex", pi: "Pi", agy: "Antigravity" };
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -22,886 +27,626 @@ function find(node, id) {
 }
 
 function activePane() {
-  const space = spaces().find((s) => s.active);
-  const tab = space?.tabs.find((t) => t.active);
-  const all = panes();
-  const f = focused();
-  return (
-    all.find((x) => x.pane === f?.pane && x.tab === tab?.id) ??
-    all.find((x) => x.tab === tab?.id && x.focused) ??
-    all.find((x) => x.tab === tab?.id) ??
-    null
-  );
+  const tab = spaces().find((s) => s.active)?.tabs.find((x) => x.active);
+  const mine = panes().filter((p) => p.tab === tab?.id), f = focused();
+  return mine.find((p) => p.pane === f?.pane) ?? mine.find((p) => p.focused) ?? mine[0] ?? null;
 }
 
-function toolSummary(tools) {
-  const names = [];
-  for (const t of tools) {
-    if (!names.includes(t.name)) names.push(t.name);
-  }
-  const shown = names.slice(0, 3).join(", ");
-  const extra = names.length > 3 ? ` +${names.length - 3}` : "";
-  const count = tools.length === 1 ? "1 tool" : `${tools.length} tools`;
-  return shown ? `${count} · ${shown}${extra}` : count;
-}
+const visible = () => window()?.visible !== false && find(layout(), "main-stack")?.active === "main-chat";
+const chatPane = () => {
+  const p = activePane();
+  return p?.terminal && p.program?.agent ? p : null;
+};
+const showTerminal = () => run("layout.select", { stack: "main-stack", child: "main" });
+const words = (e) => String(e?.message ?? e);
+const squash = (s) => (s ?? "").replace(/\s+/g, " ").trim();
+const base = (path) => path.split("/").pop();
+const tilde = (path) => (path?.startsWith(home()) ? "~" + path.slice(home().length) : path ?? "");
+
+/** One terminal's conversation; kept while the window is open so coming back is instant. */
+const newChat = () => ({
+  session: null, items: [], start: 0, end: 0, size: 0, images: "", queued: [], todos: [], settings: null,
+  phase: "loading", error: null, older: false, open: new Map(), draft: "", files: [], sending: [], todoOpen: false,
+});
 
 export default class ChatView extends View {
   init(_props, cx) {
-    this.adapter = createTranscriptAdapter();
-    this.scroll = ScrollHandle.new();
-    this.cache = new Map(); // terminal -> { agent, path, pathAt, sig, items, truncated, limit, expanded, draft }
-    this.wasVisible = false;
+    this.chats = new Map();
     this.terminal = null;
-    this.agent = null;
-    this.path = "";
-    this.pathAt = 0;
-    this.sig = "";
-    this.items = [];
-    this.truncated = 0;
-    this.tail = "";
-    this.error = null;
-    this.loading = false;
-    this.busy = false;
-    this.sending = false;
-    this.expanded = new Set();
-    this.hoveredMsg = null;
-    this.copiedId = null;
-    this.pendingScrollItem = null; // item index in `this.items`, or "bottom"
-    this.hidingScroll = false;
-    this.scrollGen = 0;
+    this.chat = newChat();
+    this.turn = 0; // bumped to end the follow loop under way
+    this.prompt = null;
+    this.answering = null;
+    this.stopping = 0;
+    this.commands = { key: "", list: [] };
+    this.pick = 0;
+    this.copied = null;
+    this.scroll = ScrollHandle.new();
     this.rowCount = 0;
-    this.itemRowOffset = 0;
-    this.limit = PAGE_ITEMS;
-    this.immediateScheduled = false;
+    this.settling = 0;
+    this.frames = 0;
+    this.rest = Infinity; // where the last scroll to the end came to lie
+    this.input = TextareaState.new({ placeholder: "Message…", rows: 1 });
+    this.input.set_auto_grow(1, 9);
+    this.input.on("change", (_e, cx) => { this.pick = 0; this.loadCommands(cx); cx.notify(); });
+    this.input.on("submit", (e, cx) => { if (!e.shift) this.submit(cx, true, !e.secondary); });
+    this.input.on("paste_other", (_e, cx) => this.pasteImage(cx));
+    if (checking()) return;
+    // The text area binds these keys itself, so on_key_down never hears them.
+    cx.bind_keys(["up", "down", "tab"].map((key) => ({ keystroke: key, action: `chat-slash-${key}`, context: "ChatSlash > Input" })));
+    cx.spawn(() => source.preparePictures());
+    cx.timer.every(1000, (cx) => this.tick(cx));
+    this.sync(cx);
+  }
 
-    this.input = TextareaState.new({ placeholder: "Message agent…", rows: 1 });
-    this.input.set_auto_grow(1, 5);
-    this.input.set_soft_wrap(true);
-    this.input.on("change", (_e, cx) => cx.notify());
-    this.input.on("submit", (_e, cx) => this.send(cx));
+  // ---- which conversation, and following it ----
 
-    if (!checking()) {
-      cx.timer.every(POLL_MS, (cx) => this.poll(cx));
+  sync(cx) {
+    const p = visible() ? chatPane() : null, terminal = p?.terminal ?? null;
+    if (terminal === this.following) return;
+    this.following = terminal;
+    const turn = ++this.turn;
+    if (!terminal) return;
+    if (terminal !== this.terminal) {
+      this.chat.draft = this.input.value();
+      this.terminal = terminal;
+      if (!this.chats.has(terminal)) this.chats.set(terminal, newChat());
+      this.chat = this.chats.get(terminal);
+      this.input.set_value(this.chat.draft);
+      this.prompt = this.answering = null;
+      this.stopping = 0;
     }
+    this.toBottom(cx, true);
+    cx.spawn((cx) => this.follow(cx, terminal, this.chat, turn));
   }
 
-  isVisible() {
-    if (window()?.visible === false) return false;
-    return find(layout(), "main-stack")?.active === "main-chat";
-  }
-
-  isNearBottom() {
-    try {
-      const vp = this.scroll.viewport_size();
-      const cs = this.scroll.content_size();
-      const off = this.scroll.offset();
-      if (!cs.height || !vp.height) return true;
-      return off.y + vp.height >= cs.height - 80;
-    } catch {
-      return true;
-    }
-  }
-
-  scrollToTarget(target) {
-    const count = this.rowCount;
-    if (!count) return;
-    if (target === "bottom") {
-      this.scroll.scroll_to_item(count - 1);
-    } else if (typeof target === "number" && target >= 0) {
-      const rowIdx = Math.min(count - 1, this.itemRowOffset + target);
-      this.scroll.scroll_to_item(rowIdx);
-    }
-  }
-
-  scheduleScroll(target, cx, hideDuringSettle = false) {
-    // Request the scroll in the current frame, then verify across a few short ticks
-    // until Markdown wrapping finishes expanding `content_size()`. When opening or
-    // switching chats, keep the list hidden for those ~1-2 frames so it appears
-    // directly at the final position with no jump or scroll animation.
-    this.pendingScrollItem = target;
-    if (hideDuringSettle) this.hidingScroll = true;
-    const gen = ++this.scrollGen;
-    if (!cx) return;
-    cx.spawn(async (cx) => {
-      let stable = 0;
-      let prevH = -1;
-      for (let step = 0; step < 8; step++) {
-        await cx.sleep(24);
-        if (gen !== this.scrollGen || !this.isVisible()) return;
-        let h = 0;
-        try { h = this.scroll.content_size().height; } catch {}
-        const needMore =
-          target === "bottom"
-            ? (this.rowCount > 0 && !this.isNearBottom())
-            : step === 0;
-        if (needMore || (h > 0 && h !== prevH)) {
-          this.scrollToTarget(target);
+  async follow(cx, terminal, chat, turn) {
+    const live = () => turn === this.turn;
+    let located = 0;
+    while (live()) {
+      try {
+        if (terminal.includes("/")) throw new Error("Chat reads session files on this computer only. Use the terminal for agents on other machines.");
+        if (!chat.session?.path || Date.now() - located > 10000) {
+          const s = await source.locate(terminal);
+          located = Date.now();
+          if (!live()) return;
+          if (s.path !== chat.session?.path) Object.assign(chat, { session: s, items: [], start: 0, end: 0, size: 0, queued: [], todos: [], settings: null });
+        }
+        if (!chat.session.path) {
+          Object.assign(chat, { phase: "empty", error: null });
           cx.notify();
-          stable = 0;
-        } else if (h > 0) {
-          stable += 1;
-          if (stable >= 2) break;
+          await cx.sleep(1500);
+          continue;
         }
-        prevH = h;
-      }
-      if (gen === this.scrollGen && this.hidingScroll) {
-        this.hidingScroll = false;
+        const got = await source.read(chat.session, chat.size ? { limit: PAGE, since: chat.end, size: chat.size, wait: 8 } : { limit: PAGE });
+        if (!live()) return;
+        if (got.unchanged) continue;
+        const first = chat.phase !== "ready", stick = first || this.stuck();
+        if (got.reset) Object.assign(chat, { items: got.page.items, start: got.page.start });
+        else chat.items = merge(chat.items, got.page.items);
+        Object.assign(chat, { end: got.page.end, size: got.size, images: got.images, queued: got.queued, todos: got.todos, settings: got.settings, phase: "ready", error: null });
+        this.settleSent(chat);
+        if (stick) this.toBottom(cx, first);
         cx.notify();
-      }
-    });
-  }
-
-  switchToTui() {
-    this.input.blur();
-    run("layout.select", { stack: "main-stack", child: "main" });
-  }
-
-  saveCache(term) {
-    if (!term) return;
-    this.cache.set(term, {
-      agent: this.agent,
-      path: this.path,
-      pathAt: this.pathAt,
-      sig: this.sig,
-      items: this.items,
-      truncated: this.truncated,
-      limit: this.limit,
-      expanded: this.expanded,
-      draft: this.input.value(),
-    });
-  }
-
-  loadCache(term) {
-    const c = this.cache.get(term);
-    if (!c) return false;
-    this.agent = c.agent;
-    this.path = c.path;
-    this.pathAt = c.pathAt;
-    this.sig = c.sig;
-    this.items = c.items;
-    this.truncated = c.truncated;
-    this.limit = c.limit;
-    this.expanded = c.expanded;
-    this.input.set_value(c.draft ?? "");
-    return true;
-  }
-
-  poll(cx, force = false) {
-    const visible = this.isVisible();
-    const justEntered = visible && !this.wasVisible;
-    this.wasVisible = visible;
-    if (!visible || this.busy) return;
-
-    const p = activePane();
-    const term = p?.terminal ?? null;
-    if (!term || !p?.program?.agent) {
-      if (this.terminal !== null || this.items.length) {
-        this.saveCache(this.terminal);
-        this.terminal = null;
-        this.agent = null;
-        this.path = "";
-        this.pathAt = 0;
-        this.sig = "";
-        this.items = [];
-        this.truncated = 0;
-        this.tail = "";
-        this.error = null;
-        cx.notify();
-      }
-      return;
-    }
-
-    const switched = term !== this.terminal;
-    if (switched) {
-      this.saveCache(this.terminal);
-      this.terminal = term;
-      this.tail = "";
-      this.error = null;
-      const hit = this.loadCache(term);
-      if (!hit) {
-        this.agent = null;
-        this.path = "";
-        this.pathAt = 0;
-        this.sig = "";
-        this.items = [];
-        this.truncated = 0;
-        this.expanded = new Set();
-        this.limit = PAGE_ITEMS;
-        this.input.set_value("");
-      }
-      this.loading = !hit;
-      if (hit && (!p.scroll || p.scroll.from_bottom === 0)) {
-        this.scheduleScroll("bottom", cx, true);
-      }
-      cx.notify();
-    }
-
-    const wantTail = p.status === "working" || p.status === "blocked";
-    const syncTui = justEntered || switched;
-    // Only sync a historical TUI viewport position when Herdr explicitly reports
-    // scrollback (`from_bottom > 0`). On alt-screen TUIs like agy (`p.scroll == null`),
-    // we cannot tell scroll position reliably, so always open at the bottom.
-    const anchor = syncTui && p.scroll && p.scroll.from_bottom > 0 ? p.scroll : null;
-    const wasAtBottom = this.isNearBottom();
-    const prevTail = this.tail;
-    const sinceSig = force ? "" : this.sig;
-    // Reuse cached session path to skip `hc get` + `lsof`, re-verifying periodically
-    // (or on enter) so `/new` inside the same terminal still switches cleanly.
-    const reuseSession =
-      !force &&
-      !justEntered &&
-      this.agent &&
-      this.path &&
-      Date.now() - this.pathAt < SESSION_RECHECK_MS
-        ? { agent: this.agent, path: this.path }
-        : null;
-
-    this.busy = true;
-    cx.spawn(async (cx) => {
-      try {
-        const res = await this.adapter.poll(term, { sinceSig, wantTail, anchor, limit: this.limit, session: reuseSession });
-        if (term === this.terminal) {
-          if (res.error) {
-            this.error = res.error;
-          } else {
-            this.error = null;
-            this.agent = res.agent ?? this.agent;
-            if (res.path !== undefined) {
-              this.path = res.path;
-              if (!reuseSession) this.pathAt = Date.now();
-            }
-            const nextTail = wantTail ? (res.tail ?? "") : "";
-            const tailChanged = nextTail !== prevTail;
-            this.tail = nextTail;
-            if (!res.unchanged) {
-              this.sig = res.sig ?? "";
-              this.items = res.items ?? [];
-              this.truncated = res.truncated ?? 0;
-            }
-            this.saveCache(term);
-            if (syncTui) {
-              let lastTextIdx = -1;
-              for (let i = this.items.length - 1; i >= 0; i--) {
-                if (this.items[i].kind !== "tools") { lastTextIdx = i; break; }
-              }
-              const useAnchor = Boolean(anchor) && typeof res.anchor === "number" && res.anchor >= 0 && res.anchor < lastTextIdx;
-              const target = useAnchor ? res.anchor : "bottom";
-              // Only mask with opacity(0) when we actually need to jump from another position
-              // or newly switched terminal; if we're already at bottom on the same session,
-              // never flash the screen blank.
-              if (target === "bottom" && !switched && this.isNearBottom()) {
-                if (!res.unchanged || tailChanged) this.scheduleScroll("bottom", cx, false);
-              } else {
-                this.scheduleScroll(target, cx, switched || useAnchor || !this.isNearBottom());
-              }
-            } else if (wasAtBottom && (!res.unchanged || tailChanged)) {
-              this.scheduleScroll("bottom", cx, false);
-            }
-          }
-        }
       } catch (e) {
-        if (term === this.terminal) this.error = String(e.message ?? e);
+        if (!live()) return;
+        chat.error = words(e);
+        chat.phase = chat.items.length ? "ready" : "failed";
+        chat.size = 0; // read it whole again
+        cx.notify();
+        await cx.sleep(3000);
       }
-      this.loading = false;
-      this.busy = false;
-      cx.notify();
-    });
+    }
   }
 
-  send(cx) {
-    const text = this.input.value().trim();
-    const term = this.terminal ?? activePane()?.terminal;
-    if (!text || !term || this.sending) return;
-    this.sending = true;
+  tick(cx) {
+    this.sync(cx);
+    const p = visible() ? chatPane() : null;
+    if (!p) return;
+    if (!this.atBottom() && this.stuck()) this.toBottom(cx);
+    if (p.status === "blocked") this.readPrompt(cx);
+    else if (this.prompt) { this.prompt = null; cx.notify(); }
+    if (p.status === "working") cx.notify(); // the clock
+    else this.stopping = 0;
+  }
+
+  loadOlder(cx) {
+    const chat = this.chat;
+    if (chat.older || !chat.start) return;
+    chat.older = true;
+    this.rest = Infinity;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await this.adapter.send(term, text);
-        this.input.set_value("");
-        this.scheduleScroll("bottom", cx);
-      } catch (e) {
-        notify({ title: "Couldn't send message", body: String(e.message ?? e), level: "error" });
-      }
-      this.sending = false;
+        const { page } = await source.read(chat.session, { limit: PAGE, before: chat.start });
+        chat.items = merge(page.items, chat.items);
+        chat.start = page.start;
+      } catch (e) { this.failed("Couldn't load earlier messages", e); }
+      chat.older = false;
       cx.notify();
-      this.poll(cx, true);
     });
   }
 
-  interrupt(cx) {
-    const term = this.terminal ?? activePane()?.terminal;
-    if (!term) return;
+  // ---- scrolling ----
+
+  atBottom() {
+    const view = this.scroll.viewport_size(), all = this.scroll.content_size();
+    return !all.height || this.scroll.offset().y + view.height >= all.height - 60;
+  }
+
+  /** At the end, or left there: content may have grown below since, but nobody scrolled up. */
+  stuck() { return this.atBottom() || this.scroll.offset().y >= this.rest - 2; }
+
+  // Markdown takes a few frames to reach its height: keep to the end until it holds still.
+  // Only frames drawn since count, or a slow one would pass for a settled one.
+  toBottom(cx, hide = false) {
+    const mine = ++this.settling;
+    this.hidden = hide;
     cx.spawn(async (cx) => {
-      try {
-        await this.adapter.interrupt(term);
-      } catch (e) {
-        notify({ title: "Couldn't interrupt agent", body: String(e.message ?? e), level: "error" });
+      let height = -1, still = 0;
+      for (let i = 0; i < 40 && still < 3 && mine === this.settling; i++) {
+        if (this.rowCount) this.scroll.scroll_to_item(this.rowCount - 1);
+        const frame = this.frames;
+        cx.notify();
+        await cx.sleep(25);
+        if (this.frames === frame) continue;
+        const now = this.scroll.content_size().height;
+        still = now === height && this.atBottom() ? still + 1 : 0;
+        height = now;
       }
-      this.poll(cx, true);
+      if (mine !== this.settling) return;
+      this.hidden = false;
+      this.rest = this.scroll.offset().y;
+      cx.notify();
     });
   }
 
-  sendKeys(keys, cx) {
-    const term = this.terminal ?? activePane()?.terminal;
-    if (!term) return;
+  // ---- acting ----
+
+  failed(title, e) { notify({ title, body: words(e), level: "error" }); }
+
+  // A sent message shows at once, until the session has it.
+  settleSent(chat) {
+    const known = [...chat.items.filter((it) => it.kind === "user").slice(-12).map((it) => userText(it.text)), ...chat.queued.map((q) => userText(q.text))];
+    chat.sending = chat.sending.filter((s) => Date.now() - s.at < 30000 && !known.some((k, i) => k === s.text && known.indexOf(k, i + 1) < 0 && !s.before.includes(k)));
+  }
+
+  // A plain Enter has put its newline in by the time it is told; Cmd+Enter puts none.
+  submit(cx, entered = false, newline = false) {
+    const chat = this.chat, terminal = this.terminal;
+    let text = this.input.value();
+    if (newline) {
+      const at = this.input.selected_range().start;
+      if (text[at - 1] === "\n") text = text.slice(0, at - 1) + text.slice(at);
+    }
+    const picks = this.matches(text);
+    if (entered && picks.length && picks[this.pick]?.name !== text.trim().slice(1)) return this.choose(picks[this.pick], cx);
+    text = text.trim();
+    const message = [...chat.files.map((f) => (/\s/.test(f) ? `"${f}"` : f)), text].filter(Boolean).join(" ");
+    if (!message || !terminal) { if (entered) this.input.set_value(text); return; }
+    if (chatPane()?.status === "blocked") {
+      this.input.set_value(text);
+      return notify({ title: `${this.agentName()} is waiting for an answer`, body: "Answer the question above first.", level: "info" });
+    }
+    const files = chat.files, sent = { text: message, at: Date.now(), before: chat.items.filter((it) => it.kind === "user").map((it) => userText(it.text)) };
+    if (!message.startsWith("/")) chat.sending.push(sent);
+    chat.files = [];
+    this.input.set_value("");
+    this.toBottom(cx);
     cx.spawn(async (cx) => {
-      try {
-        await this.adapter.sendKeys(term, keys);
-      } catch (e) {
-        notify({ title: "Couldn't send keys", body: String(e.message ?? e), level: "error" });
+      try { await source.send(terminal, message); } catch (e) {
+        chat.sending = chat.sending.filter((s) => s !== sent);
+        chat.files = files;
+        if (this.chat === chat && !this.input.value()) this.input.set_value(text);
+        else if (!chat.draft) chat.draft = text;
+        this.failed("Couldn't send the message", e);
       }
-      this.poll(cx, true);
+      cx.notify();
     });
   }
 
-  copyItem(id, text, cx) {
+  stop(cx) {
+    const terminal = this.terminal;
+    this.stopping = Date.now();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { await source.interrupt(terminal); } catch (e) { this.stopping = 0; this.failed("Couldn't stop the agent", e); }
+      cx.notify();
+    });
+  }
+
+  copy(id, text, cx) {
     cx.write_to_clipboard(text);
-    this.copiedId = id;
+    this.copied = id;
     cx.notify();
     cx.spawn(async (cx) => {
-      await cx.sleep(1600);
-      if (this.copiedId === id) {
-        this.copiedId = null;
-        cx.notify();
-      }
+      await cx.sleep(1500);
+      if (this.copied === id) { this.copied = null; cx.notify(); }
     });
   }
 
-  wrapRow(id, child, pt = 0, pb = 0) {
-    return div()
-      .id(id)
-      .flex_none()
-      .w_full()
-      .px(24)
-      .pt(pt)
-      .pb(pb)
-      .child(div().w_full().max_w(MAX_W).mx_auto().child(child));
+  attach(paths, cx) {
+    const chat = this.chat;
+    cx.spawn(async (cx) => {
+      await Promise.all(paths.filter((p) => IMAGE.test(p)).map(source.linkPicture));
+      chat.files = [...new Set([...chat.files, ...paths])];
+      cx.notify();
+    });
   }
 
-  renderUser(t, item, isFirst) {
-    const bubble = div()
-      .max_w(600)
-      .px(14)
-      .py(10)
-      .rounded(12)
-      .bg(t.raised)
-      .text_size(13.5)
-      .text_color(t.foreground)
-      .child(item.text);
-
-    return this.wrapRow(
-      `row-${item.id}`,
-      h_flex().w_full().justify_end().child(bubble),
-      isFirst ? 8 : 22,
-      8
-    );
+  pasteImage(cx) {
+    cx.spawn(async (cx) => {
+      try { const path = await source.clipboardImage(); if (path) this.attach([path], cx); } catch (e) { this.failed("Couldn't paste the image", e); }
+    });
   }
 
-  renderTools(t, item) {
-    const open = this.expanded.has(item.id);
-    const pill = h_flex()
-      .id(`tools-${item.id}`)
-      .h(24)
-      .px(8)
-      .gap(6)
-      .items_center()
-      .rounded(6)
-      .cursor_pointer()
-      .text_size(11.8)
-      .text_color(t.dim)
-      .hover((s) => s.bg(t.hover).text_color(t.muted))
-      .on_click((_e, cx) => {
-        open ? this.expanded.delete(item.id) : this.expanded.add(item.id);
-        cx.notify();
-      })
-      .child(svg(`mods/workspace-chrome/${open ? "chevron-down" : "chevron-right"}.svg`).size(10).flex_none())
-      .child(div().truncate().child(toolSummary(item.tools)));
+  // ---- the "/" list ----
 
-    const body = v_flex()
-      .w_full()
-      .gap(4)
-      .child(h_flex().child(pill))
-      .when(open, (el) =>
-        el.child(
-          v_flex()
-            .ml(10)
-            .pl(10)
-            .py(4)
-            .gap(4)
-            .border_l(1)
-            .border_color(t.border)
-            .children(
-              item.tools.map((tl, idx) =>
-                h_flex()
-                  .id(`tl-${item.id}-${idx}`)
-                  .gap(8)
-                  .items_center()
-                  .text_size(11.5)
-                  .child(div().flex_none().font_medium().text_color(t.muted).child(tl.name))
-                  .when(Boolean(tl.summary), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(tl.summary)))
-              )
-            )
-        )
-      );
-
-    return this.wrapRow(`row-${item.id}`, body, 4, 4);
+  loadCommands(cx) {
+    const agent = this.chat.session?.agent, cwd = activePane()?.cwd ?? "", key = `${agent}:${cwd}`;
+    if (!agent || !this.input.value().startsWith("/") || this.commands.key === key) return;
+    this.commands = { key, list: [] };
+    cx.spawn(async (cx) => {
+      try { this.commands = { key, list: await source.commands(agent, cwd) }; } catch (e) { console.warn("chat-view commands", words(e)); }
+      cx.notify();
+    });
   }
 
-  renderMarkdown(t, item) {
-    const copied = this.copiedId === item.id;
-    const showCopy = this.hoveredMsg === item.id || copied;
-    const content = div()
-      .id(`md-wrap-${item.id}`)
-      .relative()
-      .w_full()
-      .on_hover((on, cx) => {
-        if (on) this.hoveredMsg = item.id;
-        else if (this.hoveredMsg === item.id) this.hoveredMsg = null;
-        cx.notify();
-      })
-      .child(
-        div()
-          .w_full()
-          .text_size(13.8)
-          .text_color(t.foreground)
-          .child(TextView.markdown(`md-${item.id}`, item.text).selectable(true))
-      )
-      .when(showCopy, (el) =>
-        el.child(
-          h_flex()
-            .id(`copy-${item.id}`)
-            .absolute()
-            .top(0)
-            .right(0)
-            .h(22)
-            .px(7)
-            .gap(4)
-            .items_center()
-            .rounded(6)
-            .cursor_pointer()
-            .bg(t.raised)
-            .border_1()
-            .border_color(t.border)
-            .text_size(11)
-            .text_color(copied ? t.done : t.muted)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => this.copyItem(item.id, item.text, cx))
-            .child(svg(copied ? "mods/workspace-chrome/check.svg" : "mods/status-bar/copy.svg").size(11))
-            .child(copied ? "Copied" : "Copy")
-        )
-      );
-
-    return this.wrapRow(`row-${item.id}`, content, 8, 8);
+  matches(text = this.input.value()) {
+    const q = /^\/(\S*)$/.exec(text)?.[1]?.toLowerCase();
+    if (q === undefined) return [];
+    const starts = this.commands.list.filter((c) => c.name.toLowerCase().startsWith(q));
+    return [...starts, ...this.commands.list.filter((c) => !starts.includes(c) && c.name.toLowerCase().includes(q))].slice(0, 8);
   }
 
-  renderBlockedBanner(t) {
-    const quickBtn = (id, label, action, primary = false) =>
-      div()
-        .id(id)
-        .h(24)
-        .px(9)
-        .flex()
-        .items_center()
-        .rounded(6)
-        .cursor_pointer()
-        .text_size(11.5)
-        .bg(primary ? t.accent : t.background)
-        .text_color(primary ? t.accent_foreground : t.foreground)
-        .border_1()
-        .border_color(primary ? t.accent : t.border)
-        .hover((s) => (primary ? s.opacity(0.9) : s.bg(t.hover)))
-        .on_click(action)
-        .child(label);
-
-    return v_flex()
-      .id("blocked-banner")
-      .w_full()
-      .max_w(MAX_W)
-      .mx_auto()
-      .mb(10)
-      .p(10)
-      .gap(8)
-      .rounded(10)
-      .bg(t.blocked + "16")
-      .border_1()
-      .border_color(t.blocked + "44")
-      .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .child(div().size(16).rounded(4).bg(t.blocked + "26").flex().items_center().justify_center().text_size(10.5).font_bold().text_color(t.blocked).child("!"))
-          .child(div().flex_1().text_size(12.2).font_semibold().text_color(t.blocked).child("Needs approval"))
-          .child(quickBtn("blk-tui", "Open in TUI", () => this.switchToTui(), true))
-      )
-      .when(Boolean(this.tail), (el) =>
-        el.child(
-          div()
-            .w_full()
-            .px(10)
-            .py(6)
-            .rounded(6)
-            .bg(t.background)
-            .border_1()
-            .border_color(t.border)
-            .text_size(11.5)
-            .text_color(t.muted)
-            .child(this.tail)
-        )
-      )
-      .child(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .child(quickBtn("blk-enter", "Enter", (_e, cx) => this.sendKeys(["enter"], cx)))
-          .child(quickBtn("blk-y", "Allow (y)", (_e, cx) => this.sendKeys(["y", "enter"], cx)))
-          .child(quickBtn("blk-n", "Deny (n)", (_e, cx) => this.sendKeys(["n", "enter"], cx)))
-          .child(quickBtn("blk-esc", "Esc", (_e, cx) => this.sendKeys(["esc"], cx)))
-      );
+  choose(command, cx) {
+    this.input.set_value(`/${command.name} `);
+    const end = command.name.length + 2;
+    this.input.set_selected_range({ start: end, end });
+    this.input.focus();
+    cx.notify();
   }
 
-  renderComposer(t, pane) {
-    const working = pane?.status === "working";
-    const blocked = pane?.status === "blocked";
-    const hasText = Boolean(this.input.value().trim());
-    const canSend = hasText && !this.sending && Boolean(pane?.terminal);
+  // ---- the question on screen ----
 
-    return v_flex()
-      .id("composer-wrap")
-      .w_full()
-      .flex_none()
-      .px(24)
-      .pt(6)
-      .pb(14)
-      .bg(t.background)
-      .when(blocked, (el) => el.child(this.renderBlockedBanner(t)))
-      .child(
-        v_flex()
-          .id("composer-box")
-          .w_full()
-          .max_w(MAX_W)
-          .mx_auto()
-          .rounded(12)
-          .bg(t.raised)
-          .border_1()
-          .border_color(t.border)
-          .on_key_down((e, cx) => {
-            if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control)) {
-              this.send(cx);
-            }
-          })
-          .child(
-            Textarea.new(this.input)
-              .w_full()
-              .px(14)
-              .pt(10)
-              .pb(4)
-              .bg(t.raised)
-              .text_color(t.foreground)
-              .text_size(13.5)
-          )
-          .child(
-            h_flex()
-              .px(12)
-              .pb(8)
-              .pt(4)
-              .items_center()
-              .justify_between()
-              .text_size(11.5)
-              .text_color(t.dim)
-              .child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(div().size(6).rounded(3).bg(working ? t.working : blocked ? t.blocked : t.done))
-                  .child(this.agent ? `${this.agent} · ⌘↵` : "⌘↵")
-              )
-              .child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(
-                    div()
-                      .id("composer-tui")
-                      .h(24)
-                      .px(8)
-                      .flex()
-                      .items_center()
-                      .rounded(6)
-                      .cursor_pointer()
-                      .text_color(t.dim)
-                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                      .on_click(() => this.switchToTui())
-                      .child("TUI")
-                  )
-                  .when(working, (el) =>
-                    el.child(
-                      div()
-                        .id("composer-stop")
-                        .h(24)
-                        .px(9)
-                        .flex()
-                        .items_center()
-                        .rounded(6)
-                        .cursor_pointer()
-                        .bg(t.background)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_size(11.8)
-                        .text_color(t.blocked)
-                        .hover((s) => s.bg(t.hover))
-                        .on_click((_e, cx) => this.interrupt(cx))
-                        .child("Stop")
-                    )
-                  )
-                  .child(
-                    div()
-                      .id("composer-send")
-                      .h(24)
-                      .px(11)
-                      .flex()
-                      .items_center()
-                      .rounded(6)
-                      .cursor_pointer()
-                      .bg(canSend ? t.accent : t.background)
-                      .text_size(11.8)
-                      .font_medium()
-                      .text_color(canSend ? t.accent_foreground : t.dim)
-                      .when(canSend, (el) => el.hover((s) => s.opacity(0.9)))
-                      .on_click((_e, cx) => { if (canSend) this.send(cx); })
-                      .child(this.sending ? "…" : "Send")
-                  )
-              )
-          )
-      );
+  readPrompt(cx) {
+    if (this.reading) return;
+    this.reading = true;
+    const terminal = this.terminal;
+    cx.spawn(async (cx) => {
+      try {
+        const next = parsePrompt(await source.screen(terminal));
+        if (terminal === this.terminal && !samePrompt(next, this.prompt)) { this.prompt = next; this.toBottom(cx); }
+      } catch (e) { console.warn("chat-view prompt", words(e)); }
+      this.reading = false;
+      cx.notify();
+    });
+  }
+
+  // The screen is read again first: an answer goes only to the question it was meant for.
+  answer(cx, id, seen, keysFor) {
+    if (this.answering) return;
+    this.answering = id;
+    const terminal = this.terminal;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const now = parsePrompt(await source.screen(terminal));
+        if (!now || !isSameQuestion(now, seen)) notify({ title: "The question changed", body: "Nothing was sent.", level: "info" });
+        else for (const step of keysFor(now)) {
+          if (step.text !== undefined) await source.send(terminal, step.text, true);
+          else if (step.length) await source.keys(terminal, step);
+          await cx.sleep(200);
+        }
+      } catch (e) { this.failed("Couldn't answer", e); }
+      this.answering = null;
+      if (terminal === this.terminal) this.readPrompt(cx);
+      cx.notify();
+    });
+  }
+
+  chooseOption(cx, seen, i) {
+    const typed = this.input.value().trim();
+    if (isFreeText(seen, i)) {
+      if (seen.submit) return showTerminal(); // typed into a form: easier there
+      if (!typed) {
+        this.input.focus();
+        return notify({ title: "Type your answer below", body: "Then pick this choice again to send it.", level: "info" });
+      }
+      this.answer(cx, i, seen, (p) => {
+        const n = stepsTo(p, rowOfOption(p, i));
+        return n === null ? [] : [moveKeys(n), { text: typed }];
+      });
+      return this.input.set_value("");
+    }
+    this.answer(cx, i, seen, (p) => {
+      if (p.options[i].keys?.length) return p.options[i].keys;
+      const n = stepsTo(p, rowOfOption(p, i));
+      return [n === null ? [p.options[i].number] : [...moveKeys(n), "enter"]];
+    });
+  }
+
+  // ---- drawing: the conversation ----
+
+  agentName() { return NAMES[this.chat.session?.agent] ?? chatPane()?.program.name ?? "the agent"; }
+
+  isOpen(id, byDefault = false) { return this.chat.open.get(id) ?? byDefault; }
+  toggle(id, now, cx) { this.chat.open.set(id, !now); cx.notify(); }
+
+  row(id, child, gap = 18) {
+    return div().id(id).flex_none().w_full().px(24).pt(gap).child(div().w_full().max_w(WIDTH).mx_auto().child(child));
+  }
+
+  markdown(t, id, text, size = 13.8, color = t.foreground) {
+    return div().w_full().text_size(size).line_height(1.65).text_color(color).child(TextView.markdown(id, text).selectable(true).raw_html(false));
+  }
+
+  localImage(url) {
+    return url.startsWith(IMAGE_ROUTE) ? `${this.chat.images}/${url.slice(IMAGE_ROUTE.length)}` : null;
+  }
+
+  user(t, id, item, note) {
+    const pictures = (item.images ?? []).map((im) => this.localImage(im.url)).filter(Boolean), text = userText(item.text);
+    return v_flex().w_full().items_end().gap(5).pl(48)
+      .children(pictures.map((p, i) => picture(`${id}-img${i}`, p, 220)))
+      .when(Boolean(text), (el) => el.child(div().id(`${id}-b`).max_w("100%").px(14).py(9).rounded(14).bg(t.raised).text_size(13.8).line_height(1.55).text_color(t.foreground)
+        .child(TextView.markdown(`${id}-t`, text.replace(/([\\`*_{}[\]()#+\-.!|<>~&$])/g, "\\$1").replace(/https?:\\?\/\/\S+/g, (u) => `<${u.replace(/\\(.)/g, "$1")}>`).replace(/\n/g, "\\\n")).selectable(true))))
+      .when(Boolean(note), (el) => el.child(h_flex().gap(4).items_center().text_size(11).text_color(t.dim).child(icon(note.startsWith("From") ? "terminal" : "clock", 10, t.dim)).child(note)));
+  }
+
+  fold(t, id, open, label, { lead, tail, size = 13 } = {}) {
+    return h_flex().id(id).max_w("100%").gap(6).items_center().cursor_pointer().text_size(size).text_color(t.muted)
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => this.toggle(id, open, cx))
+      .when(Boolean(lead), (el) => el.child(lead))
+      .child(div().min_w(0).truncate().child(label))
+      .when(Boolean(tail), (el) => el.child(div().flex_none().text_color(t.dim).child(tail)))
+      .child(icon(open ? "chevron-down" : "chevron-right", 11, t.dim));
+  }
+
+  tool(t, tool) {
+    const id = `tool-${tool.id}`, open = this.isOpen(id);
+    const pictures = (tool.result_images ?? []).map((im) => this.localImage(im.url)).filter(Boolean);
+    const state = !tool.done ? spinner(12, t.muted) : tool.is_error ? icon("circle-alert", 12, t.blocked) : icon("check", 12, t.dim);
+    return v_flex().w_full()
+      .child(h_flex().id(id).w_full().h(26).px(7).gap(7).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.toggle(id, open, cx))
+        .child(icon(toolIcon(tool.name), 12, t.dim))
+        .child(div().flex_none().text_size(12.5).font_medium().text_color(tool.is_error ? t.blocked : t.muted).child(toolName(tool.name)))
+        .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(11.5).text_color(t.dim).child((tool.summary ?? "").split("\n")[0]))
+        .child(state))
+      .when(open, (el) => el.child(div().w_full().pl(26).pr(7).pt(3).pb(6).child(toolDetail(t, id, tool))))
+      .when(pictures.length > 0, (el) => el.child(h_flex().pl(26).py(4).gap(7).children(pictures.map((p, i) => picture(`${id}-img${i}`, p, 180)))));
+  }
+
+  thought(t, it, live, inset = 0) {
+    const id = `think-${it.id}`, open = this.isOpen(id, live);
+    return v_flex().w_full().px(inset).gap(4)
+      .child(h_flex().child(this.fold(t, id, open, live ? "Thinking" : "Thought", { size: 12 })))
+      .when(open, (el) => el.child(this.markdown(t, `${id}-md`, it.text ?? "", 12.5, t.muted)));
+  }
+
+  steps(t, group, live) {
+    const { id, items, tools } = group, open = this.isOpen(id), last = items.at(-1);
+    const running = tools.find((x) => !x.done), thinking = live && last.kind === "thinking";
+    if (!tools.length) return v_flex().w_full().gap(8).children(items.map((it) => this.thought(t, it, thinking && it === last)));
+    const label = live && running ? running.summary || toolName(running.name) : thinking ? "Thinking" : stepsSummary(tools);
+    const shown = open ? items : live ? items.slice(-LIVE_TAIL) : [];
+    const failed = tools.some((x) => x.is_error);
+    return v_flex().w_full()
+      .child(h_flex().w_full().child(this.fold(t, id, open, label.split("\n")[0], {
+        lead: live ? spinner(12, t.working) : icon(failed ? "circle-alert" : "wrench", 12, t.dim),
+        tail: !live && group.seconds ? elapsed(group.seconds) : null,
+      })))
+      .when(shown.length > 0, (el) => el.child(v_flex().w_full().mt(6).ml(5).pl(6).gap(3).border_l(1).border_color(t.border)
+        .children(shown.map((it) => (it.kind === "thinking" ? this.thought(t, it, thinking && it === last, 7) : this.tool(t, it.tool))))));
+  }
+
+  // A line for something the agent was told or set going: a finished job, a teammate's word.
+  event(t, id, name, text, title) {
+    const open = this.isOpen(id), long = Boolean(text);
+    return v_flex().w_full().rounded(10).border_1().border_color(t.border).overflow_hidden()
+      .child(h_flex().id(id).w_full().px(11).py(8).gap(9).items_center()
+        .when(long, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.toggle(id, open, cx)))
+        .child(icon(name, 13, t.muted))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.8).text_color(t.foreground).child(title))
+        .when(long, (el) => el.child(icon(open ? "chevron-down" : "chevron-right", 11, t.dim))))
+      .when(open && long, (el) => el.child(div().w_full().px(12).pb(10).child(this.markdown(t, `${id}-md`, text, 12.8, t.muted))));
+  }
+
+  item(t, it) {
+    const text = (it.text ?? "").trim(), id = `item-${it.id}`;
+    if (it.kind === "user") return this.user(t, id, it, sender(it.text) ? `From ${sender(it.text)}` : it.queued ? "Sent while working" : null);
+    if (it.kind === "assistant") return this.markdown(t, id, text);
+    if (it.kind === "tool" && toolKind(it.tool.name) === "agent") {
+      const { input = {}, result, done } = it.tool;
+      return this.event(t, id, done ? "users" : "loader", [input.prompt, result].filter(Boolean).join("\n\n---\n\n"), input.description || it.tool.summary || "Subagent");
+    }
+    if (it.kind === "tool") return this.event(t, id, "message", it.tool.result, (it.tool.input?.questions ?? []).map((q) => q.question).join(" · ") || "Question");
+    if (it.kind === "teammate") return this.event(t, id, "message", text, `Message from ${it.from || "a teammate"}`);
+    if (it.kind === "recap") return this.event(t, id, "sparkles", text, "Recap");
+    if (it.tool || text.includes("\n") || text.length > 90) return this.event(t, id, "layers", it.tool?.result || text, text.split("\n")[0]);
+    const line = () => div().flex_1().h(1).bg(t.border);
+    return h_flex().w_full().gap(10).items_center().text_size(11.5).text_color(t.dim).child(line()).child(div().max_w("70%").truncate().child(text)).child(line());
+  }
+
+  end(t, r) {
+    const copied = this.copied === r.id, d = new Date(r.time), two = (n) => String(n).padStart(2, "0");
+    return h_flex().w_full().gap(8).items_center().text_size(11.5).text_color(t.dim)
+      .child(h_flex().id(`copy-${r.id}`).h(22).px(6).ml(-6).gap(5).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Copy the reply as Markdown").on_click((_e, cx) => this.copy(r.id, r.text, cx))
+        .child(icon(copied ? "check" : "copy", 11, copied ? t.done : t.dim)).child(copied ? "Copied" : "Copy"))
+      .when(Boolean(r.time), (el) => el.child(`${two(d.getHours())}:${two(d.getMinutes())}`))
+      .when(r.seconds >= 10, (el) => el.child("·").child(`Worked for ${elapsed(r.seconds)}`))
+      .child(div().flex_1().h(1).ml(4).bg(t.border));
+  }
+
+  conversation(t, working) {
+    const chat = this.chat, out = [];
+    const quiet = (id, child) => out.push(this.row(id, h_flex().w_full().gap(8).items_center().text_size(12.8).text_color(t.muted).child(child), 26));
+    if (chat.start > 0) {
+      out.push(this.row("older", h_flex().w_full().justify_center().child(h_flex().id("load-older").h(26).px(12).gap(6).items_center().rounded(13).cursor_pointer()
+        .border_1().border_color(t.border).text_size(11.8).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.loadOlder(cx)).when(chat.older, (el) => el.child(spinner(11, t.muted))).child("Load earlier messages")), 16));
+    }
+    const asking = this.prompt && this.asking(); // shown as the card instead
+    const groups = rows(asking ? chat.items.slice(0, -1) : chat.items, working);
+    groups.forEach((r, i) => {
+      const live = working && i === groups.length - 1;
+      const body = r.type === "steps" ? this.steps(t, r, live) : r.type === "end" ? this.end(t, r) : this.item(t, r.item);
+      out.push(this.row(`row-${r.id}`, body, r.type === "end" ? 8 : r.item?.kind === "user" ? 26 : 16));
+    });
+    chat.sending.forEach((s, i) => out.push(this.row(`sending-${i}`, this.user(t, `sending-${i}`, s, "Sending"))));
+    chat.queued.forEach((q) => out.push(this.row(`queued-${q.id}`, this.user(t, `queued-${q.id}`, q, "Queued"))));
+    if (chat.phase === "loading") quiet("loading", spinner(13, t.muted));
+    if (chat.phase === "empty" && !chat.sending.length) quiet("empty", `No messages yet. Say something to ${this.agentName()} below.`);
+    if (chat.error) quiet("error", div().w_full().text_color(t.blocked).child(chat.error));
+    out.push(div().id("end-space").flex_none().h(20).w_full());
+    this.rowCount = out.length;
+    this.frames++;
+    return out;
+  }
+
+  // ---- drawing: above and in the composer ----
+
+  card(t, id) { return v_flex().id(id).w_full().rounded(14).bg(t.surface).border_1().border_color(t.border); }
+
+  smallButton(t, id, label, action, primary = false) {
+    return h_flex().id(id).h(26).px(11).gap(6).flex_none().items_center().rounded(13).cursor_pointer().text_size(12).font_medium()
+      .bg(primary ? t.solid : t.surface).text_color(primary ? t.solid_foreground : t.foreground)
+      .hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover))).on_click(action).child(label);
+  }
+
+  workingBar(t) {
+    const from = turnStart(this.chat.items), stopping = Date.now() - this.stopping < 6000;
+    const now = this.chat.items.at(-1), doing = now?.kind === "tool" && !now.tool.done ? (now.tool.summary || toolName(now.tool.name)).split("\n")[0] : "Working…";
+    return h_flex().w_full().h(36).pl(13).pr(5).gap(9).items_center().rounded(18).bg(t.surface).border_1().border_color(t.border).text_size(12.8).text_color(t.muted)
+      .child(spinner(13, t.working))
+      .child(div().flex_1().min_w(0).truncate().child(stopping ? "Stopping…" : doing))
+      .when(Boolean(from), (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child(elapsed((Date.now() - from) / 1000))))
+      .child(this.smallButton(t, "stop", h_flex().gap(6).items_center().child(div().size(7).rounded(1.5).bg(t.foreground)).child("Stop"), (_e, cx) => { if (!stopping) this.stop(cx); }));
+  }
+
+  todos(t, working) {
+    const { todos, todoOpen } = this.chat, done = todos.filter((x) => x.status === "completed").length;
+    if (!todos.length || done === todos.length) return null;
+    const now = todos.find((x) => x.status === "in_progress") ?? todos.find((x) => x.status !== "completed");
+    return this.card(t, "todos").overflow_hidden()
+      .child(h_flex().id("todos-head").w_full().px(13).py(8).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.chat.todoOpen = !todoOpen; cx.notify(); })
+        .child(icon("list-checks", 13, t.muted))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(todoOpen ? "Tasks" : (working && now.activeForm) || now.content))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${done}/${todos.length}`))
+        .child(icon(todoOpen ? "chevron-down" : "chevron-right", 11, t.dim)))
+      .when(todoOpen, (el) => el.child(div().id("todos-list").w_full().max_h(220).overflow_y_scrollbar().px(13).pb(10).child(todoList(t, "todo", todos, working))));
+  }
+
+  asking() {
+    const last = this.chat.items.at(-1);
+    return last && isAsk(last) && !last.tool.done ? last : null;
+  }
+
+  question(t) {
+    const p = this.prompt;
+    // The session has what the screen leaves out of a question: each choice's description.
+    const asked = this.asking()?.tool.input?.questions?.find((q) => p && squash(q.question) === squash(p.question));
+    const about = (o) => asked?.options?.find((x) => x.label === o.label)?.description;
+    const c = asked ? null : p?.context;
+    const box = this.card(t, "question").p(6).gap(4)
+      .child(h_flex().w_full().pl(10).pr(4).pt(5).gap(8).items_start()
+        .child(div().flex_1().min_w(0).text_size(13.8).font_medium().text_color(t.foreground).child(p?.question ?? `${this.agentName()} is waiting for you`))
+        .child(div().id("question-tui").p(4).rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Show terminal").on_click(showTerminal).child(icon("terminal", 13, t.muted))));
+    if (!p) return box.child(div().px(10).pb(8).text_size(12.5).text_color(t.muted).child("The question can't be read from the screen yet. Open the terminal to answer it."));
+    const command = c?.command ?? c?.raw;
+    if (c) {
+      box.child(v_flex().w_full().px(10).pb(4).gap(5).text_size(12.3).text_color(t.muted)
+        .when(Boolean(c.title), (el) => el.child(c.title))
+        .children((c.detail ?? []).map((d) => div().child(d)))
+        .when(Boolean(command), (el) => el.child(div().id("question-cmd").w_full().max_h(220).overflow_y_scrollbar().rounded(8).bg(t.background).px(10).py(8).font_family(mono()).text_size(12).text_color(t.foreground).child(command ?? "")))
+        .children((c.notes ?? []).map((n) => h_flex().gap(6).items_start().child(div().pt(3).child(icon("alert", 11, t.blocked))).child(div().flex_1().min_w(0).child(n)))));
+    }
+    box.child(v_flex().id("question-options").w_full().max_h(290).overflow_y_scrollbar().children(p.options.map((o, i) =>
+      h_flex().id(`option-${i}`).w_full().min_h(34).px(10).py(6).gap(10).items_center().rounded(8).cursor_pointer().text_size(13.5)
+        .when(o.selected, (el) => el.bg(t.hover)).hover((s) => s.bg(t.selected))
+        .on_click((_e, cx) => this.chooseOption(cx, p, i))
+        .child(div().w(14).flex_none().text_size(12).text_color(t.dim).child(o.number))
+        .when(o.checked !== null, (el) => el.child(icon(o.checked ? "square-check" : "square", 13, o.checked ? t.accent : t.muted)))
+        .child(div().flex_1().min_w(0).text_color(t.foreground).child(o.label)
+          .when(Boolean(about(o)), (el) => el.child(div().text_size(12).text_color(t.muted).child(about(o) ?? ""))))
+        .when(this.answering === i, (el) => el.child(spinner(12, t.muted))))));
+    if (p.submit) {
+      box.child(h_flex().w_full().justify_end().p(4).child(this.smallButton(t, "question-submit", p.submit.label, (_e, cx) => this.answer(cx, "submit", p, (now) => {
+        const n = now.submit && stepsTo(now, now.submit.row);
+        return typeof n === "number" ? [[...moveKeys(n), "enter"]] : [];
+      }), true)));
+    }
+    return box;
+  }
+
+  slash(t) {
+    const list = this.matches();
+    if (!list.length) return null;
+    return this.card(t, "slash").p(5).children(list.map((c, i) =>
+      h_flex().id(`slash-${c.name}`).w_full().h(30).px(9).gap(10).items_center().rounded(8).cursor_pointer()
+        .when(i === this.pick, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose(c, cx))
+        .child(div().flex_none().text_size(12.8).text_color(t.foreground).child(`/${c.name}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(c.description))));
+  }
+
+  step(by, cx) {
+    const n = this.matches().length;
+    this.pick = (this.pick + by + n) % n;
+    cx.notify();
+  }
+
+  composer(t) {
+    const { files, settings: s } = this.chat, ready = Boolean(this.input.value().trim() || files.length);
+    const round = (id, name, tip, color, action) => h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(13).cursor_pointer().tooltip(tip).hover((h) => h.bg(t.hover)).on_click(action).child(icon(name, 14, color));
+    return this.card(t, "composer").when(this.matches().length > 0, (el) => el.key_context("ChatSlash")
+      .on_action("chat-slash-up", (_e, cx) => this.step(-1, cx)).on_action("chat-slash-down", (_e, cx) => this.step(1, cx))
+      .on_action("chat-slash-tab", (_e, cx) => this.choose(this.matches()[this.pick], cx))).on_drop((e, cx) => this.attach(e.paths, cx))
+      .when(files.length > 0, (el) => el.child(h_flex().w_full().flex_wrap().px(11).pt(10).gap(7).children(files.map((f, i) =>
+        h_flex().id(`file-${i}`).max_w(240).h(IMAGE.test(f) ? 52 : 28).pl(IMAGE.test(f) ? 4 : 9).pr(5).gap(7).items_center().rounded(8).bg(t.raised).text_size(12).text_color(t.muted)
+          .child(IMAGE.test(f) ? picture(`thumb-${i}`, f, 44) : icon("file-text", 12, t.muted))
+          .child(div().min_w(0).truncate().child(base(f)))
+          .child(div().id(`file-x-${i}`).p(3).rounded(5).cursor_pointer().hover((h) => h.bg(t.hover)).on_click((_e, cx) => { this.chat.files = files.filter((x) => x !== f); cx.notify(); }).child(icon("x", 11, t.muted)))))))
+      .child(Textarea.new(this.input).w_full().px(14).pt(11).pb(3).bg(t.surface).text_color(t.foreground).text_size(13.8))
+      .child(h_flex().w_full().px(7).pb(7).gap(4).items_center()
+        .child(round("attach", "paperclip", "Attach files", t.muted, (_e, cx) => cx.spawn(async (cx) => {
+          try { this.attach((await pickFiles({ prompt: "Attach", multiple: true })) ?? [], cx); } catch (e) { this.failed("Couldn't pick files", e); }
+        })))
+        .child(div().flex_1())
+        .when(Boolean(s?.contextTokens), (el) => el.child(div().pr(6).text_size(11.5).text_color(t.dim).child(`${tokens(s.contextTokens ?? 0)} context`)))
+        .child(h_flex().id("send").size(26).flex_none().items_center().justify_center().rounded(13).cursor_pointer().tooltip("Send (Enter, Shift+Enter for a new line)")
+          .bg(ready ? t.foreground : t.raised).when(ready, (el) => el.hover((h) => h.opacity(0.85))).on_click((_e, cx) => this.submit(cx)).child(icon("arrow-up", 14, ready ? t.background : t.dim))));
+  }
+
+  facts(t, pane) {
+    const s = this.chat.settings, fact = (name, text) => h_flex().min_w(0).gap(4).items_center().child(icon(name, 11, t.dim)).child(div().min_w(0).truncate().child(text));
+    const branch = pane.branch ?? s?.gitBranch;
+    return h_flex().w_full().h(22).px(6).gap(12).items_center().text_size(11.5).text_color(t.dim)
+      .when(Boolean(s?.model), (el) => el.child(fact("sparkles", `${modelName(s.model)}${s.effort ? ` · ${s.effort}` : ""}`)))
+      .child(fact("folder", tilde(pane.cwd)))
+      .when(Boolean(branch) && branch !== "HEAD", (el) => el.child(fact("git-branch", branch)));
   }
 
   render(cx) {
-    const t = theme();
-    const p = activePane();
-    const isAgent = Boolean(p?.terminal && p?.program?.agent);
-
-    // Trigger an immediate poll when switching into Chat or switching agent tabs,
-    // instead of waiting for the next 1.2s timer tick.
-    if (!checking() && isAgent && this.isVisible() && (!this.wasVisible || p.terminal !== this.terminal) && !this.busy && !this.immediateScheduled) {
-      this.immediateScheduled = true;
-      cx.spawn(async (cx) => {
-        this.immediateScheduled = false;
-        this.poll(cx);
-      });
+    const t = theme(), pane = chatPane();
+    if (!checking() && visible() && (pane?.terminal ?? null) !== this.following) cx.spawn(async (cx) => this.sync(cx));
+    const page = v_flex().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border);
+    if (!pane) {
+      return page.items_center().justify_center().gap(12).child(div().text_size(13).text_color(t.muted).child("No agent is running in this terminal"))
+        .child(this.smallButton(t, "to-tui", "Show terminal", showTerminal));
     }
-
-    if (!isAgent) {
-      this.rowCount = 0;
-      return v_flex()
-        .size_full()
-        .rounded(10)
-        .overflow_hidden()
-        .bg(t.background)
-        .border_1()
-        .border_color(t.border)
-        .items_center()
-        .justify_center()
-        .gap(10)
-        .child(div().text_size(13).text_color(t.muted).child("Chat view is available for agent terminals"))
-        .child(
-          div()
-            .id("empty-to-tui")
-            .h(26)
-            .px(12)
-            .flex()
-            .items_center()
-            .rounded(6)
-            .cursor_pointer()
-            .bg(t.raised)
-            .border_1()
-            .border_color(t.border)
-            .text_size(12)
-            .text_color(t.foreground)
-            .hover((s) => s.bg(t.hover))
-            .on_click(() => this.switchToTui())
-            .child("Switch to Terminal")
-        );
-    }
-
-    const working = p.status === "working";
-    const rows = [];
-
-    if (this.truncated > 0) {
-      rows.push(
-        this.wrapRow(
-          "row-trunc",
-          h_flex()
-            .justify_center()
-            .child(
-              h_flex()
-                .id("load-earlier")
-                .h(24)
-                .px(10)
-                .items_center()
-                .rounded(12)
-                .cursor_pointer()
-                .bg(t.raised)
-                .border_1()
-                .border_color(t.border)
-                .text_size(11.5)
-                .text_color(t.muted)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_click((_e, cx) => {
-                  this.limit += PAGE_ITEMS;
-                  this.poll(cx, true);
-                })
-                .child(`Load earlier (${this.truncated} hidden)`)
-            ),
-          14,
-          4
-        )
-      );
-    }
-
-    this.itemRowOffset = rows.length;
-
-    if (this.error) {
-      rows.push(
-        this.wrapRow(
-          "row-error",
-          div()
-            .p(10)
-            .rounded(8)
-            .bg(t.blocked + "16")
-            .border_1()
-            .border_color(t.blocked + "44")
-            .text_size(12.5)
-            .text_color(t.blocked)
-            .child(`Couldn't load transcript: ${this.error}`),
-          14,
-          8
-        )
-      );
-    } else if (this.loading && !this.items.length) {
-      rows.push(
-        this.wrapRow(
-          "row-loading",
-          h_flex()
-            .gap(8)
-            .items_center()
-            .text_size(12.5)
-            .text_color(t.dim)
-            .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(t.muted).spin(900))
-            .child("Loading conversation…"),
-          24,
-          8
-        )
-      );
-    } else if (!this.items.length) {
-      rows.push(
-        this.wrapRow(
-          "row-empty",
-          div().text_size(13).text_color(t.dim).child("No messages yet. Send a prompt below to start."),
-          24,
-          8
-        )
-      );
-    } else {
-      for (let i = 0; i < this.items.length; i++) {
-        const item = this.items[i];
-        if (item.role === "user") rows.push(this.renderUser(t, item, i === 0));
-        else if (item.kind === "tools") rows.push(this.renderTools(t, item));
-        else if (item.kind === "markdown") rows.push(this.renderMarkdown(t, item));
-      }
-    }
-
-    if (working) {
-      rows.push(
-        this.wrapRow(
-          "row-working",
-          v_flex()
-            .gap(6)
-            .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .text_size(12)
-                .text_color(t.muted)
-                .child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900))
-                .child("Working…")
-            )
-            .when(Boolean(this.tail), (el) =>
-              el.child(
-                div()
-                  .w_full()
-                  .px(10)
-                  .py(6)
-                  .rounded(8)
-                  .bg(t.raised)
-                  .text_size(11.5)
-                  .text_color(t.dim)
-                  .child(this.tail)
-              )
-            ),
-          8,
-          12
-        )
-      );
-    }
-
-    // Bottom breathing spacer so `scroll_to_item(last)` reveals the final reply cleanly.
-    rows.push(div().id("row-end-spacer").flex_none().h(12).w_full());
-    this.rowCount = rows.length;
-    if (this.pendingScrollItem !== null) {
-      const target = this.pendingScrollItem;
-      this.pendingScrollItem = null;
-      this.scrollToTarget(target);
-    }
-    const showLatest = !this.hidingScroll && this.items.length > 0 && !this.isNearBottom();
-
-    return v_flex()
-      .size_full()
-      .min_h(0)
-      .rounded(10)
-      .overflow_hidden()
-      .bg(t.background)
-      .border_1()
-      .border_color(t.border)
-      .child(
-        div()
-          .relative()
-          .flex_1()
-          .min_h(0)
-          .w_full()
-          .child(
-            v_flex()
-              .id("chat-scroll")
-              .size_full()
-              .when(this.hidingScroll, (el) => el.opacity(0))
-              .overflow_y_scrollbar()
-              .track_scroll(this.scroll)
-              .mode("always")
-              .children(rows)
-          )
-          .when(showLatest, (el) =>
-            el.child(
-              h_flex()
-                .id("jump-latest")
-                .absolute()
-                .bottom(10)
-                .right(20)
-                .h(26)
-                .px(10)
-                .gap(4)
-                .items_center()
-                .rounded(13)
-                .cursor_pointer()
-                .bg(t.raised)
-                .border_1()
-                .border_color(t.border)
-                .text_size(11.5)
-                .text_color(t.muted)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_click((_e, cx) => { this.scrollToTarget("bottom"); cx.notify(); })
-                .child("↓ Latest")
-            )
-          )
-      )
-      .child(this.renderComposer(t, p));
+    const working = pane.status === "working", blocked = pane.status === "blocked";
+    const above = [this.todos(t, working), blocked ? this.question(t) : working ? this.workingBar(t) : null, this.slash(t)].filter(Boolean);
+    const list = this.conversation(t, working || blocked);
+    return page
+      .child(div().relative().flex_1().min_h(0).w_full()
+        .child(v_flex().id("chat-scroll").size_full().when(this.hidden, (el) => el.opacity(0)).overflow_y_scrollbar().track_scroll(this.scroll).children(list))
+        .when(!this.hidden && !this.atBottom(), (el) => el.child(h_flex().absolute().bottom(10).left(0).w_full().justify_center()
+          .child(h_flex().id("to-bottom").size(30).items_center().justify_center().rounded(15).cursor_pointer().bg(t.raised).border_1().border_color(t.border).hover((s) => s.bg(t.hover))
+            .tooltip("Latest").on_click((_e, cx) => this.toBottom(cx)).child(icon("chevron-down", 14, t.foreground))))))
+      .child(div().flex_none().w_full().px(16).pt(4).pb(6).child(v_flex().w_full().max_w(WIDTH + 16).mx_auto().gap(7).children(above).child(this.composer(t)).child(this.facts(t, pane))));
   }
 }

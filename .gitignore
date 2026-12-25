@@ -18,3 +18,5 @@
 *.d.ts
 jsconfig.json
 __pycache__/
+mods/chat-view/bin/
+mods/chat-view/.pictures

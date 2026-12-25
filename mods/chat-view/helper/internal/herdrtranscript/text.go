@@ -1,0 +1,196 @@
+package herdrtranscript
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"chat-helper/internal/jsonx"
+)
+
+// JavaScript's `\s` (WhiteSpace and LineTerminator), for regexps that must
+// match what V8's do. Go's `\s` is ASCII only.
+const jsWS = `\t\n\v\f\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}`
+
+// re compiles a JS regexp source after spelling `\s` and `\S` out.
+func re(src string) *regexp.Regexp {
+	src = strings.ReplaceAll(src, `[^\s<]`, `[^`+jsWS+`<]`)
+	src = strings.ReplaceAll(src, `\S`, `[^`+jsWS+`]`)
+	src = strings.ReplaceAll(src, `[\s>]`, `[`+jsWS+`>]`)
+	src = strings.ReplaceAll(src, `\s`, `[`+jsWS+`]`)
+	return regexp.MustCompile(src)
+}
+
+var (
+	reANSI             = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]`)
+	reSystemReminder   = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
+	reCodexMemCitation = regexp.MustCompile(`(?s)<oai-mem-citation>.*?</oai-mem-citation>`)
+	reCommandName      = regexp.MustCompile(`(?s)<command-name>(.*?)</command-name>`)
+	reCommandArgs      = regexp.MustCompile(`(?s)<command-args>(.*?)</command-args>`)
+	reCommandOut       = regexp.MustCompile(`(?s)<local-command-(?:stdout|stderr)>(.*?)</local-command-(?:stdout|stderr)>`)
+	reTaskSummary      = regexp.MustCompile(`(?s)<task-notification>.*?<summary>(.*?)</summary>`)
+	reAnyTag           = re(`^\s*<([a-z][a-z0-9-]*)>`)
+	// pi's `/skill:<name> [args]`: the whole SKILL.md in front of what the user typed.
+	rePiSkill       = regexp.MustCompile(`^<skill name="([^"]+)" location="[^"]*">\r?\n(?s:.*?)\r?\n</skill>(?:\r?\n\r?\n((?s:.+)))?$`)
+	reLeadingTag    = re(`^\s*<([a-z][a-z0-9_-]*)[\s>]`)
+	reTeammateStart = re(`^(?:Another Claude session sent a message:\s*)?<teammate-message[\s>]`)
+	reTeammate      = regexp.MustCompile(`(?s)<teammate-message\b([^>]*)>(.*?)</teammate-message>`)
+	reAttr          = regexp.MustCompile(`([a-zA-Z_][\w-]*)="([^"]*)"`)
+	reSetModel      = re("<local-command-stdout>(?:Set model to|Kept model as) (?:`([^`]+)`|([^\\s<]+))")
+	reSetEffort     = regexp.MustCompile(`<local-command-stdout>Set effort level to ([A-Za-z]+)`)
+	reTaskID        = re(`<task-id>\s*([A-Za-z0-9_-]{1,64})\s*</task-id>`)
+	reOutputFile    = re(`<output-file>\s*([^<\n]+?)\s*</output-file>`)
+	reInlineResult  = regexp.MustCompile(`(?s)<result>(.*?)</result>`)
+	reToolUseID     = re(`<tool-use-id>\s*([A-Za-z0-9_-]{1,128})\s*</tool-use-id>`)
+	reDataURL       = regexp.MustCompile(`(?s)^data:(image/[a-z+.-]+);base64,(.*)$`)
+	reCodexContext  = re(`^\s*<([a-z][a-z0-9_]*)>`)
+	reGuardianFence = re("(?s)^```(?:json)?\\s*\\n(.*?)\\n?```$")
+	reShell         = regexp.MustCompile(`(^|/)(ba|z)?sh$`)
+)
+
+func stripANSI(s string) string { return reANSI.ReplaceAllString(s, "") }
+
+func stripReminders(s string) string { return reSystemReminder.ReplaceAllString(s, "") }
+
+func stripCodexCitations(s string) string { return reCodexMemCitation.ReplaceAllString(s, "") }
+
+func trim(s string) string { return jsonx.TrimJS(s) }
+
+func trimStart(s string) string { return strings.TrimLeftFunc(s, jsonx.IsJSSpace) }
+
+func trimEnd(s string) string { return strings.TrimRightFunc(s, jsonx.IsJSSpace) }
+
+// truncate is the TS truncate: n UTF-16 units, never half a surrogate pair,
+// then "\n…".
+func truncate(s string, n int) string {
+	units := 0
+	for i, r := range s {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+		if units+w > n {
+			return s[:i] + "\n…"
+		}
+		units += w
+	}
+	return s
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// collapse is s.split(/\s+/).filter(Boolean).join(' ').
+func collapse(s string) string { return strings.Join(strings.FieldsFunc(s, jsonx.IsJSSpace), " ") }
+
+// unescapeXml replaces in the TS order: &lt; &gt; &quot; &apos; then &amp;.
+func unescapeXML(s string) string {
+	s = strings.ReplaceAll(s, "&lt;", "<")
+	s = strings.ReplaceAll(s, "&gt;", ">")
+	s = strings.ReplaceAll(s, "&quot;", `"`)
+	s = strings.ReplaceAll(s, "&apos;", "'")
+	return strings.ReplaceAll(s, "&amp;", "&")
+}
+
+// lineTerminator reports whether r ends a line for a JS multiline regexp.
+func lineTerminator(r rune) bool { return r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029 }
+
+// trimLineEnds is .replace(/[ \t]+$/gm, ”): the spaces and tabs before
+// every line terminator and at the end.
+func trimLineEnds(s string) string {
+	var b strings.Builder
+	run := -1 // start of the pending [ \t] run
+	for i, r := range s {
+		if r == ' ' || r == '\t' {
+			if run < 0 {
+				run = i
+			}
+			continue
+		}
+		if run >= 0 {
+			if !lineTerminator(r) {
+				b.WriteString(s[run:i])
+			}
+			run = -1
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// exitCodeFailed is /^Exit code: (\d+)/m.exec(raw) with exit[1] !== '0'.
+func exitCodeFailed(raw string) bool {
+	at := 0
+	for {
+		rest := raw[at:]
+		if strings.HasPrefix(rest, "Exit code: ") {
+			d := rest[len("Exit code: "):]
+			n := 0
+			for n < len(d) && d[n] >= '0' && d[n] <= '9' {
+				n++
+			}
+			if n > 0 {
+				return d[:n] != "0"
+			}
+		}
+		// The next line start.
+		next := -1
+		for i, r := range rest {
+			if lineTerminator(r) {
+				next = at + i + utf8.RuneLen(r)
+				break
+			}
+		}
+		if next < 0 {
+			return false
+		}
+		at = next
+	}
+}
+
+// jsLower is String.prototype.toLowerCase. Go's ToLower maps each rune on
+// its own; JS's differs only where SpecialCasing says (a dotted capital I
+// becomes two code points, a capital sigma depends on its neighbours), so a
+// string with either is unsure.
+func jsLower(s string) string {
+	if strings.ContainsAny(s, "İΣ") {
+		unsure()
+	}
+	return strings.ToLower(s)
+}
+
+// parseInt is Number.parseInt(String(raw), 10) for a query string: NaN is
+// ok=false.
+func parseInt(raw string) (float64, bool) {
+	s := trimStart(raw)
+	neg := false
+	if s != "" && (s[0] == '-' || s[0] == '+') {
+		neg = s[0] == '-'
+		s = s[1:]
+	}
+	n := 0
+	for n < len(s) && s[n] >= '0' && s[n] <= '9' {
+		n++
+	}
+	if n == 0 {
+		return 0, false
+	}
+	f, _ := strconv.ParseFloat(s[:n], 64) // ±Inf past the range, as V8
+	if neg {
+		f = -f
+	}
+	return f, true
+}
+
+// ParseInt is parseInt for the herdr routes' query values.
+func ParseInt(raw string) (float64, bool) { return parseInt(raw) }
