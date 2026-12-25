@@ -1,6 +1,6 @@
 // bun test tests/turns.test.js
-import { guess, expect, test } from "bun:test";
-import { elapsed, imagePaths, lineDiff, merge, modelName, pieces, rows, sender, shorten, stepsSummary, toolSummary, turns, userText } from "../mods/chat-view/turns.js";
+import { expect, test } from "bun:test";
+import { guess, elapsed, imagePaths, lineDiff, merge, modelName, pieces, rows, sender, shorten, stepsSummary, toolSummary, turns, userText } from "../mods/chat-view/turns.js";
 
 const time = (s) => new Date(1.7e12 + s * 1000).toISOString();
 const tool = (id, name, s, extra = {}) => ({ id, kind: "tool", time: time(s), tool: { id, name, done: true, input: {}, ...extra } });
