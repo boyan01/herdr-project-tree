@@ -7,17 +7,17 @@ import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from 
 import { spaces, panes, terminals, focused, run, theme, layout, window, checking, notify, openOverlay, home, pickFiles, settings } from "herdr";
 import * as source from "./source.js";
 import { parsePrompt, samePrompt, isSameQuestion, isFreeText, rowOfOption, stepsTo, moveKeys } from "./prompt.js";
-import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, toolSummary, shorten, elapsed, modelName, tokens, turns, turnStart, userText, sender, isAsk, guess, imagePaths, pieces, plainFences } from "./turns.js";
+import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, toolSummary, shorten, elapsed, modelName, tokens, turns, turnStart, userText, sender, isAsk, imagePaths, pieces, plainFences } from "./turns.js";
+import { Track, TAIL, place } from "./track.js";
 import { icon, spinner, mono, toolDetail, todoList, picture } from "./parts.js";
 
 const WIDTH = 780;
 const PAGE = 60;
 const OLDER = 200; // messages kept read ahead of the ones drawn
-const ROWS = 40; // rows drawn at first, and added each time the top comes near
-const MOST = 120; // rows left drawn at the end: a redraw takes about 0.15 ms each, and Herdr stops long ones
 const LIVE_TAIL = 4;
 const FONT = ".SystemUIFont"; // the app's own has no bold: **emphasis** would not show
 const TURNS = 80; // of the person's messages, read ahead for the lines at the side
+const GLIDE = 420; // ms, for a jump to roll there
 const MOVE = 220; // ms, for what stands above the composer to open or close
 const RAIL = 300, GAP = 9; // the height those lines take at most, and each of them
 const STRIP = 6; // pictures shown under folded steps
@@ -50,13 +50,10 @@ const words = (e) => String(e?.message ?? e);
 const squash = (s) => (s ?? "").replace(/\s+/g, " ").trim();
 const base = (path) => path.split("/").pop();
 
-/** The row with this id. A run of steps is named after its first, which older messages can change. */
-const place = (groups, id) => (id ? groups.findIndex((r) => r.id === id || r.items?.some((it) => `steps-${it.id}` === id)) : -1);
-
 /** One terminal's conversation; kept while the window is open so coming back is instant. */
 const newChat = () => ({
   session: null, items: [], start: 0, end: 0, size: 0, images: "", queued: [], todos: [], settings: null,
-  phase: "loading", error: null, older: false, from: null, to: null, named: new Map(), open: new Map(), draft: "", files: [], sending: [], todoOpen: false,
+  phase: "loading", error: null, older: false, named: new Map(), open: new Map(), draft: "", files: [], sending: [], todoOpen: false,
 });
 
 export default class ChatView extends View {
@@ -74,8 +71,11 @@ export default class ChatView extends View {
     this.scroll = ScrollHandle.new();
     this.rowCount = 0;
     this.settling = 0;
-    this.groups = []; // rows(); drawn from `first` up to `last`, with `above` messages before
-    this.first = this.last = this.above = 0;
+    this.track = new Track(); // which rows are drawn, and where
+    this.above = 0; // messages before them
+    this.jumps = 0; // bumped to end the jump under way
+    this.gliding = null; // while it rolls: {since, shift}
+    this.gauge = null; // rows drawn unseen for their height: [from, to]
     this.grouped = {}; // what `groups` and `marks` were made from
     this.marks = []; // turns(), one line each at the side
     this.railAt = Infinity; // the first line shown of them
@@ -85,13 +85,6 @@ export default class ChatView extends View {
     this.seen = null; // the terminal and turn last marked as looked at
     this.hold = null; // while that moves: {height, free, until}, see lift()
     this.status = null;
-    this.heights = new Map(); // row id -> its height, once drawn
-    this.guesses = new Map(); // row id -> guess() of it, until then
-    this.pivot = null; // the id of the row the drawn ones are laid out from, see conversation()
-    this.over = this.under = 0; // the room for all rows before it, and for it and all after
-    this.keep = null; // where to scroll to in the next frame, from the pivot
-    this.dragging = false; // a button is held: maybe on the scroll bar
-    this.lastY = 0;
     this.mark = this.hovered = null; // the ids of the turn in view, and of the line pointed at
     this.scaled = new Map(); // "height path" -> source.scaled()
     this.toScale = [];
@@ -131,9 +124,7 @@ export default class ChatView extends View {
       this.prompt = this.answering = this.mark = this.hovered = this.slot = this.hold = null;
       this.panel = { kind: null, was: null, at: 0 };
       this.sizes = {};
-      this.heights.clear();
-      this.guesses.clear();
-      this.pivot = this.keep = null;
+      this.track.clear();
       this.railAt = Infinity;
       this.stopping = 0;
       this.toBottom(cx, true);
@@ -153,7 +144,10 @@ export default class ChatView extends View {
           const s = await source.locate(terminal);
           located = Date.now();
           if (!live()) return;
-          if (s.path !== chat.session?.path) Object.assign(chat, { session: s, from: null, to: null, items: [], start: 0, end: 0, size: 0, queued: [], todos: [], settings: null });
+          if (s.path !== chat.session?.path) {
+            this.track.clear();
+            Object.assign(chat, { session: s, items: [], start: 0, end: 0, size: 0, queued: [], todos: [], settings: null });
+          }
         }
         if (!chat.session.path) {
           Object.assign(chat, { phase: "empty", error: null });
@@ -206,89 +200,14 @@ export default class ChatView extends View {
   // Everything is there to scroll to, but only the rows around are drawn: more come at the
   // end that is near, from messages read ahead, and those far off at the other end go.
   extend(cx) {
-    const chat = this.chat, { groups, first, last } = this;
+    const { chat } = this;
     if (!this.following || chat.phase !== "ready" || this.hidden) return;
     if (!this.dragging && chat.start > 0 && !chat.older && (this.above < OLDER || this.marks.length < TURNS)) this.loadOlder(cx, chat);
-    const { height } = this.scroll.viewport_size(), { y } = this.scroll.offset(), resting = y === this.lastY;
-    if (!height || !groups.length || this.keep !== null) return;
-    const p = place(groups, this.pivot);
-    if (this.dragging) this.ease(p, y, height, cx);
-    else this.lastY = y;
-    const top = this.over - this.span(first, p), end = this.over + this.span(p, last);
-    const ahead = height * (this.dragging ? 1 : 2); // fewer rows are drawn sooner
-    if ((first > 0 && y < top - height) || (last < groups.length && y > end)) this.drawAt(y, top, end, cx);
-    else if ((first > 0 && y < top + ahead) || (last < groups.length && y + height > end - ahead)) this.drawAround(p, y - this.over, cx);
-    else if (last - first > MOST && this.atBottom()) {
-      chat.from = null; // back at the end: draw little again
-      this.toBottom(cx);
-    } else if (!this.dragging && (resting || top < height * 2)) this.trueUp(p, y, cx);
-  }
-
-  tall(r) {
-    if (!this.heights.has(r.id) && !this.guesses.has(r.id)) this.guesses.set(r.id, guess(r));
-    return this.heights.get(r.id) ?? this.guesses.get(r.id);
-  }
-
-  /** The height of the rows from..to. */
-  span(from, to) {
-    let sum = 0;
-    for (let i = from; i < to; i++) sum += this.tall(this.groups[i]);
-    return sum;
-  }
-
-  // Heights turned out other than guessed, or older messages came: the room is set right,
-  // what is in view staying where it is. Not under a drag, which counts on the room as it is.
-  trueUp(p, y, cx) {
-    const over = this.span(0, p), under = this.span(p, this.groups.length), by = over - this.over;
-    if (Math.abs(by) < 1 && Math.abs(under - this.under) < 1) return;
-    if (Math.abs(by) >= 1) {
-      this.keep = y - this.over;
-      this.rest += by;
-      this.over = over;
-    }
-    this.under = under;
+    const { height } = this.scroll.viewport_size(), { track } = this, { over } = track;
+    if (!height || !track.look(this.scroll.offset().y, height, { dragging: this.dragging, end: this.atBottom() })) return;
+    if (track.keep !== null) this.rest += track.over - over;
+    if (track.from === null) this.toBottom(cx);
     cx.notify();
-  }
-
-  // Under a drag, what the guesses were off by goes a little with every move, as a share of the
-  // way left to that end: the chat's first and last rows meet the ends of the bar.
-  ease(p, y, height, cx) {
-    const by = y - this.lastY, { over, under } = this;
-    const off = by < 0 ? over - this.span(0, p) : under - this.span(p, this.groups.length);
-    const shift = off * by / Math.max(1, Math.abs(by), by < 0 ? this.lastY : over + under - height - this.lastY);
-    if (Math.abs(shift) < 4 && Math.abs(off) >= 4 && y > 0) return; // wait for more of a move
-    this.lastY = y;
-    this.over += shift;
-    this.under -= shift;
-    if (shift) cx.notify();
-  }
-
-  /** Draws the rows in view and some screens of them before and after; the view is at `y` from row `p`. */
-  drawAround(p, y, cx) {
-    const { groups } = this, { height } = this.scroll.viewport_size(), more = height * (this.dragging ? 2 : 4);
-    let from = p, to, at = 0; // where `from`, then `to`, begins
-    while (from > 0 && at > y - more) at -= this.tall(groups[--from]);
-    while (from < groups.length - 1 && at + this.tall(groups[from]) < y - more) at += this.tall(groups[from++]);
-    for (to = from; to < groups.length && at < y + height + more; to++) at += this.tall(groups[to]);
-    this.between(from, Math.max(to, from + 1));
-    cx.notify();
-  }
-
-  /** Draws the rows around `y`, far from those drawn from `top` to `end`: found by its share of the room there. */
-  drawAt(y, top, end, cx) {
-    const { groups, first, last } = this, all = this.over + this.under, before = y < top;
-    const from = before ? 0 : last, to = before ? first : groups.length, room = before ? top : all - end;
-    let left = (before ? y : y - end) * this.span(from, to) / Math.max(1, room), i = from;
-    while (i < to - 1 && left > this.tall(groups[i])) left -= this.tall(groups[i++]);
-    this.pivot = groups[i].id;
-    this.over = Math.max(0, y - left);
-    this.under = all - this.over;
-    this.drawAround(i, left, cx);
-  }
-
-  between(from, to) {
-    this.chat.from = this.groups[Math.max(0, from)].id;
-    this.chat.to = to < this.groups.length ? this.groups[to - 1].id : null; // null: to the end, and what comes
   }
 
   // ---- the lines at the side, one per message of the person's ----
@@ -296,31 +215,45 @@ export default class ChatView extends View {
   markTurn(cx) {
     if (!this.following || this.hidden) return;
     const line = this.atBottom() ? Infinity : this.scroll.offset().y + 60;
-    let top = this.over - this.span(this.first, Math.max(this.first, place(this.groups, this.pivot))), mark = null;
-    for (const [i, r] of this.groups.entries()) {
-      if (top > line || i >= this.last) break;
+    const { track } = this;
+    let top = track.rows.length ? track.top(track.first) : 0, mark = null;
+    for (const [i, r] of track.rows.entries()) {
+      if (top > line || i >= track.last) break;
       if (r.item?.kind === "user" && !sender(r.item.text)) mark = r.id;
-      if (i >= this.first) top += this.tall(r);
+      if (i >= track.first) top += track.tall(r);
     }
     if (mark !== this.mark) { this.mark = mark; cx.notify(); }
   }
 
-  jump(id, cx) {
-    const at = place(this.groups, id);
-    if (at < 0) return;
-    if (at < this.first || at >= this.last) this.between(at - ROWS / 2, at + ROWS);
-    const mine = ++this.settling; // ends a scroll to the end, too
+  /** Rolls to the row with this id. */
+  jump(id, cx, then) {
+    const { track } = this, mine = ++this.jumps, live = () => mine === this.jumps;
+    this.settling++; // ends a scroll to the end
     this.hidden = false;
     this.rest = Infinity;
-    this.pivot = this.groups[at].id;
-    this.over = this.span(0, at);
-    this.under = this.span(at, this.groups.length);
-    cx.spawn(async (cx) => { // more than once: near the end there may not be room enough until all has its height
-      for (let i = 0; i < 6 && mine === this.settling; i++) {
-        this.keep = 8;
-        cx.notify();
-        await cx.sleep(40);
-      }
+    cx.spawn(async (cx) => {
+      const { height } = this.scroll.viewport_size(), at = () => place(track.rows, id);
+      const drawn = async () => { const frame = this.frames; cx.notify(); for (let i = 0; i < 20 && frame === this.frames; i++) await cx.sleep(8); };
+      if (at() < 0) return;
+      this.gauge = track.near(at(), height);
+      await drawn();
+      await cx.sleep(8); // sizes are told after the frame
+      if (!live() || at() < 0) return;
+      this.gauge = null;
+      // From the middle of another jump: about where that one is by now.
+      const left = this.gliding ? this.gliding.shift * Math.max(0, 1 - (Date.now() - this.gliding.since) / GLIDE) ** 2 : 0;
+      track.jump(at(), this.scroll.offset().y - left, height);
+      this.gliding = null;
+      await drawn();
+      if (!live()) return;
+      this.gliding = { since: Date.now(), shift: track.shift };
+      track.shift = 0;
+      cx.notify();
+      await cx.sleep(GLIDE + 40);
+      if (!live()) return;
+      track.land();
+      cx.notify();
+      then?.();
     });
   }
 
@@ -349,7 +282,7 @@ export default class ChatView extends View {
 
   atBottom() {
     const view = this.scroll.viewport_size(), all = this.scroll.content_size();
-    return !this.chat.to && (!all.height || this.scroll.offset().y + view.height >= all.height - 60);
+    return !this.track.to && (!all.height || this.scroll.offset().y + view.height >= all.height - 60);
   }
 
   /** At the end, or left there: content may have grown below since, but nobody scrolled up. */
@@ -360,7 +293,10 @@ export default class ChatView extends View {
   toBottom(cx, hide = false) {
     const mine = ++this.settling;
     this.hidden = hide;
-    if (this.chat.to) this.chat.from = this.chat.to = null;
+    this.jumps++;
+    this.gauge = null;
+    if (this.track.to || this.track.leaving.length) this.track.toEnd();
+    else this.track.land();
     cx.spawn(async (cx) => {
       let height = -1, still = 0;
       for (let i = 0; i < 40 && still < 3 && mine === this.settling; i++) {
@@ -765,46 +701,31 @@ export default class ChatView extends View {
       this.grouped = { items: chat.items, asking, working, groups: rows(asking ? chat.items.slice(0, -1) : chat.items, working) };
       this.marks = turns(chat.items);
     }
-    const { groups } = this.grouped;
-    let first = place(groups, chat.from);
-    if (first < 0) first = Math.max(0, groups.length - ROWS);
-    if (groups.length) chat.from = groups[first].id;
-    const end = place(groups, chat.to), last = end < first ? groups.length : end + 1;
-    if (last === groups.length) chat.to = null;
-    Object.assign(this, { groups, first, last, above: groups.slice(0, first).reduce((n, r) => n + (r.items?.length ?? 1), 0) });
-    if (!groups.length) this.pivot = null;
-    else {
-      let p = place(groups, this.pivot);
-      if (p < 0) [p, this.over, this.under] = [first, this.span(0, first), this.span(first, groups.length)];
-      const at = Math.max(first, Math.min(last - 1, p)), by = this.span(p, at) - this.span(at, p);
-      this.over += by;
-      this.under -= by;
-      this.pivot = groups[at].id;
-    }
-    // Two boxes: rows before the pivot stand on the floor of the first, the others hang from the
-    // ceiling of the second. The boxes keep their height while rows come, go and find theirs, so
-    // nothing in view moves and the scroll bar stays under the pointer.
-    const pivot = place(groups, this.pivot), before = v_flex().w_full().flex_none().justify_end().h(Math.max(0, this.over));
-    const after = v_flex().w_full().flex_none().when(last < groups.length, (el) => el.h(Math.max(0, this.under)));
-    for (let i = first; i < last; i++) {
+    const { track } = this, { groups } = this.grouped;
+    track.set(groups);
+    this.above = groups.slice(0, track.first).reduce((n, r) => n + (r.items?.length ?? 1), 0);
+    const draw = (i) => {
       const r = groups[i], live = working && i === groups.length - 1;
       const body = r.type === "steps" ? this.steps(t, r, live) : r.type === "end" ? this.end(t, r) : this.item(t, r.item);
-      (i < pivot ? before : after).child(this.row(`row-${r.id}`, body, r.type === "end" ? 8 : r.item?.kind === "user" ? 26 : 16).on_size_change((size) => { this.heights.set(r.id, size.height / (settings().zoom ?? 1)); }));
-    }
-    out.push(before, this.keeper(), after);
-    if (!chat.to) this.latest(t, out, quiet);
-    out.push(div().id("end-space").flex_none().h(20).w_full());
-    this.rowCount = out.length;
+      return this.row(`row-${r.id}`, body, r.type === "end" ? 8 : r.item?.kind === "user" ? 26 : 16).on_size_change((size) => { track.heights.set(r.id, size.height / (settings().zoom ?? 1)); });
+    };
+    const { before, after } = track.drawn(), box = () => v_flex().w_full().flex_none().relative().top(track.shift).transition("top", { duration: this.gliding ? GLIDE : 0, easing: "ease-out" });
+    if (!track.to) this.latest(t, out, quiet);
+    const all = [box().id("rows-before").justify_end().h(Math.max(0, track.over)).children(before.map(draw)), this.keeper(),
+      box().id("rows-after").when(track.to !== null, (el) => el.h(Math.max(0, track.under))).children([...after.map(draw), ...out]),
+      div().id("end-space").flex_none().h(TAIL).w_full()];
+    if (this.gauge) all[1].child(v_flex().id("gauge").absolute().left(0).top(0).w(this.scroll.viewport_size().width).opacity(0).children(groups.slice(...this.gauge).flatMap((r, i) => (track.heights.has(r.id) ? [] : [draw(this.gauge[0] + i)]))));
+    this.rowCount = all.length;
     this.frames++;
-    return out;
+    return all;
   }
 
   // An empty child as tall as the view, lying where the view is to be: scrolling to it goes
   // there in the same frame.
   keeper() {
-    const { height } = this.scroll.viewport_size(), y = this.keep, el = div().id("keeper").flex_none().w(1);
+    const { height } = this.scroll.viewport_size(), y = this.track.keep, el = div().id("keeper").relative().flex_none().w(1);
     if (y === null) return el.h(0);
-    this.keep = null;
+    this.track.keep = null;
     this.scroll.scroll_to_item(1);
     return el.h(height).mt(y).mb(-(height + y));
   }
@@ -1055,7 +976,7 @@ export default class ChatView extends View {
         .children(this.rail(t))
         .when(!this.hidden && !this.atBottom(), (el) => el.child(h_flex().absolute().bottom(10).left(0).w_full().justify_center()
           .child(h_flex().id("to-bottom").size(30).items_center().justify_center().rounded(15).cursor_pointer().bg(t.raised).border_1().border_color(t.border).hover((s) => s.bg(t.hover))
-            .tooltip("Latest").on_click((_e, cx) => this.toBottom(cx)).child(icon("chevron-down", 14, t.foreground))))))
+            .tooltip("Latest").on_click((_e, cx) => this.jump(this.track.rows.at(-1)?.id, cx, () => this.toBottom(cx))).child(icon("chevron-down", 14, t.foreground))))))
       .child(div().flex_none().w_full().px(16).pt(4).pb(12).child(v_flex().w_full().max_w(WIDTH + 16).mx_auto().child(drawer).child(div().relative().w_full().child(this.composer(t, pane)).children(slash ? [slash] : []))));
   }
 }

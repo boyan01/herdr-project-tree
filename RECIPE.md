@@ -46,7 +46,7 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   moves, arrow keys page, Cmd+C copies). Small ones are copies scaled with `sips` (`scaled.sh`). A
   finished turn ends with Copy, the time and "Worked for …". At the left edge, a faint line for each message the
   person sent (from three on; longer for a longer turn, 300px at most, then they scroll): pointed at,
-  it shows the message and the reply; clicked, the chat goes there. A code block, a
+  it shows the message and the reply; clicked, the chat rolls there (420ms; from afar, without the messages between). A code block, a
   table (as Markdown), a command and its output each show a copy button at the top right while
   pointed at. Above the composer: open tasks, and a pill with what the agent is doing now and
   Stop, or, when it is `blocked`, a card edged in `blocked` with its question and the choices to
@@ -55,6 +55,7 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   takes files and pasted images, Enter sends, "/" lists commands and skills over the chat. The terminal stays alive across switches.
   Only rows some screens around the view are drawn; the rest keep room of a guessed height, so the
   scroll bar covers all messages read and a drag on it never finds the chat's height changed.
+  `track.js` holds those sums, apart from any drawing; `tests/track.test.js` plays drags and jumps on it.
   A finished agent whose chat shows in the active window counts as looked at (label `herdr.seen`).
 - **Status bar** (28px): machine, branch, agent count and how many need you; on the right
   "Copy reply" (when the focused pane runs an agent) and the command palette hint.
