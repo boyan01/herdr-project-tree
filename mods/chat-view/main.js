@@ -82,6 +82,7 @@ export default class ChatView extends View {
     this.panel = { kind: null, was: null, at: 0 }; // what stands above the composer: "question", "working" or nothing
     this.sizes = {}; // the heights of what can stand there
     this.slot = null; // the height they are given; null until first known
+    this.seen = null; // the terminal and turn last marked as looked at
     this.hold = null; // while that moves: {height, free, until}, see lift()
     this.status = null;
     this.heights = new Map(); // row id -> its height
@@ -105,7 +106,7 @@ export default class ChatView extends View {
     cx.spawn(() => source.preparePictures());
     cx.timer.every(1000, (cx) => this.tick(cx));
     // Reads what the app already has in memory, so often is cheap; switching waits for it.
-    cx.timer.every(100, (cx) => { this.sync(cx); this.settleDock(cx); this.extend(cx); this.markTurn(cx); this.scaleSome(cx); });
+    cx.timer.every(100, (cx) => { this.sync(cx); this.settleDock(cx); this.markSeen(cx); this.extend(cx); this.markTurn(cx); this.scaleSome(cx); });
   }
 
   // ---- which conversation, and following it ----
@@ -184,6 +185,15 @@ export default class ChatView extends View {
     else if (this.prompt) { this.prompt = null; cx.notify(); }
     if (p.status === "working") cx.notify(); // the clock
     else this.stopping = 0;
+  }
+
+  // Herdr counts an agent as looked at only when its terminal shows; its chat does as well.
+  markSeen(cx) {
+    if (!this.following || this.chat.phase !== "ready" || chatPane()?.status !== "done" || !window()?.active) return;
+    const turn = terminals().find((x) => x.address === this.following)?.turn, mark = `${this.following} ${turn}`;
+    if (turn === undefined || mark === this.seen) return;
+    this.seen = mark;
+    cx.spawn(() => source.seen(this.following, turn).catch((e) => console.error("mark seen", e)));
   }
 
   // Everything is there to scroll to, but only the rows around are drawn: more come at the

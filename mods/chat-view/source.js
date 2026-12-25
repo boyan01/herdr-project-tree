@@ -42,6 +42,8 @@ export const screen = (terminal) => act(["read", terminal]);
 export const send = (terminal, text, force = false) => act(["send", ...(force ? ["--force"] : []), "--", terminal, text]);
 export const keys = (terminal, list) => act(["keys", terminal, ...list]);
 export const interrupt = (terminal) => act(["interrupt", terminal]);
+/** Herdr's own mark, in no document of its: the last turn someone looked at, shared by its windows. */
+export const seen = (terminal, turn) => act(["label", terminal, `herdr.seen=${turn}`]);
 
 // The app draws pictures only from under its own folder, and reloads a mod when a
 // file in it changes, hidden ones aside: a hidden link leads to where they are kept.
