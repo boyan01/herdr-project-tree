@@ -10,6 +10,7 @@
 !/mods/
 /mods/*
 !/mods/chat-view/
+!/mods/image-view/
 !/mods/space-tree/
 !/mods/status-bar/
 !/mods/top-bar/

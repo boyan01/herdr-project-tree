@@ -148,6 +148,13 @@ export const userText = (text) => (text ?? "").replace(/<\/?pasted_content[^>]*>
 /** The terminal whose agent sent this message with `hc send`; null for the person's own. */
 export const sender = (text) => /^\s*<hc from="([^"]*)"/.exec(text ?? "")?.[1] ?? null;
 
+/** Paths of image files a message names, code blocks aside. */
+export const imagePaths = (text) =>
+  [...new Set((text ?? "").replace(/^(`{3,}|~{3,})[\s\S]*?^\1/gm, "").match(/(?<![\w:/.])(?:~|\/[^\s`"'<>()|:*\/]+)\/[^\s`"'<>()|:*]*\.(?:png|jpe?g|gif|webp)\b/gi) ?? [])];
+
+/** Markdown the way this app draws it best: a language on a fence only adds an empty line. */
+export const plainFences = (text) => text.replace(/^(\s*(?:`{3,}|~{3,}))[^\n`]+$/gm, "$1");
+
 /** The lines of a change: {op: " " | "-" | "+", text}. */
 export function lineDiff(before, after) {
   const a = before ? before.split("\n") : [], b = after ? after.split("\n") : [];

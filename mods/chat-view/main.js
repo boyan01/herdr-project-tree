@@ -4,10 +4,10 @@
 // parts.js draws the small things; this file holds the state and the page.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, run, theme, layout, window, checking, notify, home, pickFiles } from "herdr";
+import { spaces, panes, focused, run, theme, layout, window, checking, notify, openOverlay, home, pickFiles } from "herdr";
 import * as source from "./source.js";
 import { parsePrompt, samePrompt, isSameQuestion, isFreeText, rowOfOption, stepsTo, moveKeys } from "./prompt.js";
-import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, elapsed, modelName, tokens, turnStart, userText, sender, isAsk } from "./turns.js";
+import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, elapsed, modelName, tokens, turnStart, userText, sender, isAsk, imagePaths, plainFences } from "./turns.js";
 import { icon, spinner, mono, toolDetail, todoList, picture } from "./parts.js";
 
 const WIDTH = 780;
@@ -15,6 +15,8 @@ const PAGE = 60;
 const OLDER = 200; // messages kept read ahead of the ones drawn
 const ROWS = 40; // rows drawn at first, and added each time the top comes near
 const LIVE_TAIL = 4;
+const FONT = ".SystemUIFont"; // the app's own has no bold: **emphasis** would not show
+const STRIP = 6; // pictures shown under folded steps
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 const IMAGE_ROUTE = "/api/herdr/image/"; // how chat-helper names a session's own pictures
 const NAMES = { claude: "Claude", codex: "Codex", pi: "Pi", agy: "Antigravity" };
@@ -51,7 +53,7 @@ const place = (groups, id) => (id ? groups.findIndex((r) => r.id === id || r.ite
 /** One terminal's conversation; kept while the window is open so coming back is instant. */
 const newChat = () => ({
   session: null, items: [], start: 0, end: 0, size: 0, images: "", queued: [], todos: [], settings: null,
-  phase: "loading", error: null, older: false, from: null, open: new Map(), draft: "", files: [], sending: [], todoOpen: false,
+  phase: "loading", error: null, older: false, from: null, named: new Map(), open: new Map(), draft: "", files: [], sending: [], todoOpen: false,
 });
 
 export default class ChatView extends View {
@@ -134,6 +136,7 @@ export default class ChatView extends View {
         else chat.items = merge(chat.items, got.page.items);
         Object.assign(chat, { end: got.page.end, size: got.size, images: got.images, queued: got.queued, todos: got.todos, settings: got.settings, phase: "ready", error: null });
         this.settleSent(chat);
+        this.findPictures(cx, chat, got.page.items);
         if (stick) this.toBottom(cx, first);
         cx.notify();
       } catch (e) {
@@ -184,6 +187,7 @@ export default class ChatView extends View {
         if (chat.session === session && chat.start === start) {
           chat.items = merge(page.items, chat.items);
           chat.start = page.start;
+          this.findPictures(cx, chat, page.items);
           cx.notify();
         }
       } catch (e) {
@@ -295,7 +299,7 @@ export default class ChatView extends View {
   attach(paths, cx) {
     const chat = this.chat;
     cx.spawn(async (cx) => {
-      await Promise.all(paths.filter((p) => IMAGE.test(p)).map(source.linkPicture));
+      await source.linkPictures(paths.filter((p) => IMAGE.test(p)));
       chat.files = [...new Set([...chat.files, ...paths])];
       cx.notify();
     });
@@ -405,7 +409,40 @@ export default class ChatView extends View {
   }
 
   markdown(t, id, text, size = 13.8, color = t.foreground) {
-    return div().w_full().text_size(size).line_height(1.65).text_color(color).child(TextView.markdown(id, text).selectable(true).raw_html(false));
+    return div().w_full().text_size(size).line_height(1.65).text_color(color).child(TextView.markdown(id, plainFences(text)).selectable(true).raw_html(false));
+  }
+
+  // Pictures a message names by path are shown with it, once known to exist.
+  findPictures(cx, chat, items) {
+    const paths = items.flatMap((it) => (it.kind === "user" || it.kind === "assistant" ? imagePaths(it.text) : [])).filter((p) => !chat.named.has(p));
+    if (!paths.length) return;
+    paths.forEach((p) => chat.named.set(p, null));
+    const full = (p) => p.replace(/^~/, home());
+    cx.spawn(async (cx) => {
+      const found = new Set(await source.linkPictures(paths.map(full)));
+      const stick = this.stuck();
+      paths.forEach((p) => found.has(full(p)) && chat.named.set(p, full(p)));
+      if (chat === this.chat && stick) this.toBottom(cx);
+      cx.notify();
+    });
+  }
+
+  picturesOf(it) {
+    const own = (it.tool?.result_images ?? it.images ?? []).map((im) => this.localImage(im.url));
+    const named = it.kind === "tool" || it.tool ? [] : imagePaths(it.text).map((p) => this.chat.named.get(p));
+    return [...new Set([...own, ...named].filter(Boolean))];
+  }
+
+  picture(id, path, height) {
+    return picture(id, path, height, () => {
+      const all = [...new Set(this.chat.items.flatMap((it) => this.picturesOf(it)))], index = all.indexOf(path);
+      const images = (index < 0 ? [path] : all).map((p) => ({ path: p, draw: source.drawn(p) }));
+      openOverlay({ mod: "image-view", kind: "dialog", frame: "none", width: 0.94, height: 0.92, props: { images, index: Math.max(0, index) } });
+    });
+  }
+
+  strip(id, paths, height) {
+    return h_flex().w_full().flex_wrap().gap(8).children(paths.map((p, i) => this.picture(`${id}-img${i}`, p, height)));
   }
 
   localImage(url) {
@@ -413,9 +450,11 @@ export default class ChatView extends View {
   }
 
   user(t, id, item, note) {
-    const pictures = (item.images ?? []).map((im) => this.localImage(im.url)).filter(Boolean), text = userText(item.text);
+    const pictures = this.picturesOf(item);
+    // Attached files are sent as paths before the text: the picture says it already.
+    const text = userText(item.text).split(/(?<=\s)/).reduce((out, w) => (out || !this.chat.named.get(w.trim()) ? out + w : out), "");
     return v_flex().w_full().items_end().gap(5).pl(48)
-      .children(pictures.map((p, i) => picture(`${id}-img${i}`, p, 220)))
+      .children(pictures.map((p, i) => this.picture(`${id}-img${i}`, p, 200)))
       .when(Boolean(text), (el) => el.child(div().id(`${id}-b`).max_w("100%").px(14).py(9).rounded(14).bg(t.raised).text_size(13.8).line_height(1.55).text_color(t.foreground)
         .child(TextView.markdown(`${id}-t`, text.replace(/([\\`*_{}[\]()#+\-.!|<>~&$])/g, "\\$1").replace(/https?:\\?\/\/\S+/g, (u) => `<${u.replace(/\\(.)/g, "$1")}>`).replace(/\n/g, "\\\n")).selectable(true))))
       .when(Boolean(note), (el) => el.child(h_flex().gap(4).items_center().text_size(11).text_color(t.dim).child(icon(note.startsWith("From") ? "terminal" : "clock", 10, t.dim)).child(note)));
@@ -433,7 +472,7 @@ export default class ChatView extends View {
 
   tool(t, tool) {
     const id = `tool-${tool.id}`, open = this.isOpen(id);
-    const pictures = (tool.result_images ?? []).map((im) => this.localImage(im.url)).filter(Boolean);
+    const pictures = this.picturesOf({ tool });
     const state = !tool.done ? spinner(12, t.muted) : tool.is_error ? icon("circle-alert", 12, t.blocked) : icon("check", 12, t.dim);
     return v_flex().w_full()
       .child(h_flex().id(id).w_full().h(26).px(7).gap(7).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover))
@@ -443,7 +482,7 @@ export default class ChatView extends View {
         .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(11.5).text_color(t.dim).child((tool.summary ?? "").split("\n")[0]))
         .child(state))
       .when(open, (el) => el.child(div().w_full().pl(26).pr(7).pt(3).pb(6).child(toolDetail(t, id, tool))))
-      .when(pictures.length > 0, (el) => el.child(h_flex().pl(26).py(4).gap(7).children(pictures.map((p, i) => picture(`${id}-img${i}`, p, 180)))));
+      .when(pictures.length > 0, (el) => el.child(div().w_full().pl(26).py(4).child(this.strip(id, pictures, 160))));
   }
 
   thought(t, it, live, inset = 0) {
@@ -459,12 +498,14 @@ export default class ChatView extends View {
     if (!tools.length) return v_flex().w_full().gap(8).children(items.map((it) => this.thought(t, it, thinking && it === last)));
     const label = live && running ? running.summary || toolName(running.name) : thinking ? "Thinking" : stepsSummary(tools);
     const shown = open ? items : live ? items.slice(-LIVE_TAIL) : [];
-    const failed = tools.some((x) => x.is_error);
+    const failed = tools.some((x) => x.is_error), pictures = shown.length ? [] : items.flatMap((it) => (it.tool ? this.picturesOf(it) : []));
     return v_flex().w_full()
       .child(h_flex().w_full().child(this.fold(t, id, open, label.split("\n")[0], {
-        lead: live ? spinner(12, t.working) : icon(failed ? "circle-alert" : "wrench", 12, t.dim),
+        lead: live ? spinner(12, t.working) : failed ? icon("circle-alert", 12, t.dim) : null,
         tail: !live && group.seconds ? elapsed(group.seconds) : null,
       })))
+      .when(pictures.length > 0, (el) => el.child(v_flex().w_full().pt(8).gap(6).child(this.strip(id, pictures.slice(0, STRIP), 120))
+        .when(pictures.length > STRIP, (x) => x.child(div().text_size(11.5).text_color(t.dim).child(`${pictures.length - STRIP} more images inside`)))))
       .when(shown.length > 0, (el) => el.child(v_flex().w_full().mt(6).ml(5).pl(6).gap(3).border_l(1).border_color(t.border)
         .children(shown.map((it) => (it.kind === "thinking" ? this.thought(t, it, thinking && it === last, 7) : this.tool(t, it.tool))))));
   }
@@ -484,7 +525,10 @@ export default class ChatView extends View {
   item(t, it) {
     const text = (it.text ?? "").trim(), id = `item-${it.id}`;
     if (it.kind === "user") return this.user(t, id, it, sender(it.text) ? `From ${sender(it.text)}` : it.queued ? "Sent while working" : null);
-    if (it.kind === "assistant") return this.markdown(t, id, text);
+    if (it.kind === "assistant") {
+      const pictures = this.picturesOf(it);
+      return v_flex().w_full().gap(10).child(this.markdown(t, id, text)).when(pictures.length > 0, (el) => el.child(this.strip(id, pictures, 200)));
+    }
     if (it.kind === "tool" && toolKind(it.tool.name) === "agent") {
       const { input = {}, result, done } = it.tool;
       return this.event(t, id, done ? "users" : "loader", [input.prompt, result].filter(Boolean).join("\n\n---\n\n"), input.description || it.tool.summary || "Subagent");
@@ -504,8 +548,7 @@ export default class ChatView extends View {
         .tooltip("Copy the reply as Markdown").on_click((_e, cx) => this.copy(r.id, r.text, cx))
         .child(icon(copied ? "check" : "copy", 11, copied ? t.done : t.dim)).child(copied ? "Copied" : "Copy"))
       .when(Boolean(r.time), (el) => el.child(`${two(d.getHours())}:${two(d.getMinutes())}`))
-      .when(r.seconds >= 10, (el) => el.child("·").child(`Worked for ${elapsed(r.seconds)}`))
-      .child(div().flex_1().h(1).ml(4).bg(t.border));
+      .when(r.seconds >= 10, (el) => el.child("·").child(`Worked for ${elapsed(r.seconds)}`));
   }
 
   // Rows were added above: an empty child as tall as the view, lying where the view was,
@@ -558,7 +601,7 @@ export default class ChatView extends View {
   workingBar(t) {
     const from = turnStart(this.chat.items), stopping = Date.now() - this.stopping < 6000;
     const now = this.chat.items.at(-1), doing = now?.kind === "tool" && !now.tool.done ? (now.tool.summary || toolName(now.tool.name)).split("\n")[0] : "Working…";
-    return h_flex().w_full().h(36).pl(13).pr(5).gap(9).items_center().rounded(18).bg(t.surface).border_1().border_color(t.border).text_size(12.8).text_color(t.muted)
+    return h_flex().w_full().h(26).pl(8).pr(4).gap(9).items_center().text_size(12.8).text_color(t.muted)
       .child(spinner(13, t.working))
       .child(div().flex_1().min_w(0).truncate().child(stopping ? "Stopping…" : doing))
       .when(Boolean(from), (el) => el.child(div().flex_none().text_size(12).text_color(t.dim).child(elapsed((Date.now() - from) / 1000))))
@@ -638,23 +681,21 @@ export default class ChatView extends View {
   }
 
   composer(t) {
-    const { files, settings: s } = this.chat, ready = Boolean(this.input.value().trim() || files.length);
+    const { files } = this.chat, ready = Boolean(this.input.value().trim() || files.length);
     const round = (id, name, tip, color, action) => h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(13).cursor_pointer().tooltip(tip).hover((h) => h.bg(t.hover)).on_click(action).child(icon(name, 14, color));
     return this.card(t, "composer").when(this.matches().length > 0, (el) => el.key_context("ChatSlash")
       .on_action("chat-slash-up", (_e, cx) => this.step(-1, cx)).on_action("chat-slash-down", (_e, cx) => this.step(1, cx))
       .on_action("chat-slash-tab", (_e, cx) => this.choose(this.matches()[this.pick], cx))).on_drop((e, cx) => this.attach(e.paths, cx))
       .when(files.length > 0, (el) => el.child(h_flex().w_full().flex_wrap().px(11).pt(10).gap(7).children(files.map((f, i) =>
         h_flex().id(`file-${i}`).max_w(240).h(IMAGE.test(f) ? 52 : 28).pl(IMAGE.test(f) ? 4 : 9).pr(5).gap(7).items_center().rounded(8).bg(t.raised).text_size(12).text_color(t.muted)
-          .child(IMAGE.test(f) ? picture(`thumb-${i}`, f, 44) : icon("file-text", 12, t.muted))
+          .child(IMAGE.test(f) ? this.picture(`thumb-${i}`, f, 44) : icon("file-text", 12, t.muted))
           .child(div().min_w(0).truncate().child(base(f)))
           .child(div().id(`file-x-${i}`).p(3).rounded(5).cursor_pointer().hover((h) => h.bg(t.hover)).on_click((_e, cx) => { this.chat.files = files.filter((x) => x !== f); cx.notify(); }).child(icon("x", 11, t.muted)))))))
-      .child(Textarea.new(this.input).w_full().px(14).pt(11).pb(3).bg(t.surface).text_color(t.foreground).text_size(13.8))
-      .child(h_flex().w_full().px(7).pb(7).gap(4).items_center()
+      .child(h_flex().w_full().p(7).gap(6).items_end()
         .child(round("attach", "paperclip", "Attach files", t.muted, (_e, cx) => cx.spawn(async (cx) => {
           try { this.attach((await pickFiles({ prompt: "Attach", multiple: true })) ?? [], cx); } catch (e) { this.failed("Couldn't pick files", e); }
         })))
-        .child(div().flex_1())
-        .when(Boolean(s?.contextTokens), (el) => el.child(div().pr(6).text_size(11.5).text_color(t.dim).child(`${tokens(s.contextTokens ?? 0)} context`)))
+        .child(Textarea.new(this.input).flex_1().min_w(0).py(3).bg(t.surface).text_color(t.foreground).text_size(13.8))
         .child(h_flex().id("send").size(26).flex_none().items_center().justify_center().rounded(13).cursor_pointer().tooltip("Send (Enter, Shift+Enter for a new line)")
           .bg(ready ? t.foreground : t.raised).when(ready, (el) => el.hover((h) => h.opacity(0.85))).on_click((_e, cx) => this.submit(cx)).child(icon("arrow-up", 14, ready ? t.background : t.dim))));
   }
@@ -665,12 +706,14 @@ export default class ChatView extends View {
     return h_flex().w_full().h(22).px(6).gap(12).items_center().text_size(11.5).text_color(t.dim)
       .when(Boolean(s?.model), (el) => el.child(fact("sparkles", `${modelName(s.model)}${s.effort ? ` · ${s.effort}` : ""}`)))
       .child(fact("folder", tilde(pane.cwd)))
-      .when(Boolean(branch) && branch !== "HEAD", (el) => el.child(fact("git-branch", branch)));
+      .when(Boolean(branch) && branch !== "HEAD", (el) => el.child(fact("git-branch", branch)))
+      .child(div().flex_1())
+      .when(Boolean(s?.contextTokens), (el) => el.child(div().flex_none().child(`${tokens(s.contextTokens ?? 0)} context`)));
   }
 
   render(cx) {
     const t = theme(), pane = chatPane();
-    const page = v_flex().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border);
+    const page = v_flex().size_full().min_h(0).font_family(FONT).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border);
     if (!pane) {
       return page.items_center().justify_center().gap(12).child(div().text_size(13).text_color(t.muted).child("No agent is running in this terminal"))
         .child(this.smallButton(t, "to-tui", "Show terminal", showTerminal));

@@ -12,7 +12,7 @@ See [RECIPE.md](RECIPE.md) for exactly what it shows and does.
 
 ## Install
 
-Copy `layouts/tree.json` and the four folders in `mods/` into `~/.config/herdr-app`, then (Chat
+Copy `layouts/tree.json` and the five folders in `mods/` into `~/.config/herdr-app`, then (Chat
 needs [Go](https://go.dev) once, to build its session reader):
 
 ```sh

@@ -48,8 +48,12 @@ const linkOf = (path) => `links/${[...path].reduce((h, c) => (Math.imul(h, 31) +
 
 export const preparePictures = () =>
   exec("sh", ["-c", 'mkdir -p "$1/links" "$1/pasted" "$1/images" && ln -sfn "$1" "$2"', "sh", CACHE(), `${dir()}/.pictures`]);
-/** Makes a file of the person's drawable; `drawn(path)` is then what to draw. */
-export const linkPicture = (path) => exec("ln", ["-sfn", path, `${CACHE()}/${linkOf(path)}`]);
+/** Makes those of `paths` that are files drawable, as `drawn(path)`; resolves with them. */
+export async function linkPictures(paths) {
+  const args = paths.flatMap((p) => [p, `${CACHE()}/${linkOf(p)}`]);
+  const r = await exec("sh", ["-c", 'while [ $# -gt 1 ]; do [ -f "$1" ] && ln -sfn "$1" "$2" && printf "%s\\n" "$1"; shift 2; done; true', "sh", ...args]);
+  return r.stdout.split("\n").filter(Boolean);
+}
 export const drawn = (path) =>
   `mods/chat-view/.pictures/${path.startsWith(CACHE() + "/") ? path.slice(CACHE().length + 1) : linkOf(path)}`;
 

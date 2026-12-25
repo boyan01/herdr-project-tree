@@ -39,7 +39,9 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   (`main-chat`, laid out after [alma](https://github.com/yetone/alma)'s herdr chat): a 780px
   column of the person's messages in bubbles on the right, replies as plain Markdown, and each
   run of thinking and tool calls folded to one line ("Ran 2 commands, edited 1 file 12s"; open,
-  every call with its command, diff and result; the last 4 show while the agent works). A
+  every call with its command, diff and result; the last 4 show while the agent works). Pictures
+  always show, those a tool read under its folded line and those a message names by path with
+  the message; a click opens them large (`mods/image-view`, arrow keys page). A
   finished turn ends with Copy, the time and "Worked for …". Above the composer: open tasks,
   what the agent is doing now with Stop, and, when it is `blocked`, its question with the
   choices to click. The composer takes files and pasted images, Enter sends, "/" lists commands
@@ -100,6 +102,7 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   `build.sh`. `helper/internal` and `prompt.js` (the question on the agent's screen) are copied
   from alma at 3ab07d1, MIT, see `LICENSE-alma`; they are maintained here, not synced. The
   icons are Lucide's.
+- `mods/image-view` (new): the dialog `mods/chat-view` opens a picture in.
 - `tests/test_parsers.py`: agent detection and viewport reply matching
   (`python3 -m unittest discover -s tests -v`). `tests/turns.test.js`: how the chat groups a
   session (`bun test tests`).

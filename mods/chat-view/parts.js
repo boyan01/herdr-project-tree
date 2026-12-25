@@ -1,7 +1,7 @@
 // Drawing without state: icons, a tool's detail, the lines under a composer.
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { settings } from "herdr";
+import { settings, theme } from "herdr";
 import { drawn } from "./source.js";
 import { isTodo, lineDiff } from "./turns.js";
 
@@ -68,5 +68,6 @@ export function toolDetail(t, id, tool) {
   return body;
 }
 
-export const picture = (id, path, height) =>
-  div().id(id).max_w("100%").rounded(8).overflow_hidden().child(image(drawn(path)).max_h(height).max_w("100%").rounded(8));
+export const picture = (id, path, height, open) =>
+  div().id(id).flex_none().max_w("100%").rounded(8).border_1().border_color(theme().border).overflow_hidden().cursor_pointer().hover((s) => s.opacity(0.85)).on_click(open)
+    .child(image(drawn(path)).h(height).max_w("100%").rounded(8));
