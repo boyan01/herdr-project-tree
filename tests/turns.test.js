@@ -1,6 +1,6 @@
 // bun test tests/turns.test.js
 import { expect, test } from "bun:test";
-import { elapsed, imagePaths, lineDiff, merge, modelName, rows, sender, shorten, stepsSummary, toolSummary, userText } from "../mods/chat-view/turns.js";
+import { elapsed, imagePaths, lineDiff, merge, modelName, rows, sender, shorten, stepsSummary, toolSummary, turns, userText } from "../mods/chat-view/turns.js";
 
 const time = (s) => new Date(1.7e12 + s * 1000).toISOString();
 const tool = (id, name, s, extra = {}) => ({ id, kind: "tool", time: time(s), tool: { id, name, done: true, input: {}, ...extra } });
@@ -76,4 +76,10 @@ test("only a really long message is cut", () => {
   expect(shorten("一行\n".repeat(14))).toBe(null);
   expect(shorten("line\n".repeat(40))).toBe("line\n".repeat(12).trimEnd() + "…");
   expect(shorten("字".repeat(5000)).length).toBe(601);
+});
+
+test("each message with the reply its turn ended on", () => {
+  const got = turns([...turn, { id: "v", kind: "user", text: "", time: time(80) }, { id: "w", kind: "assistant", text: "## 好\n- **a** `b` [c](http://d)\n|--|--|" }]);
+  expect(got.map((x) => [x.id, x.text, x.reply])).toEqual([["u", "fix it", "Done."], ["v", "Image", "好 a b c"]]);
+  expect(turns([...turn, { id: "x", kind: "user", text: '<hc from="t7">done</hc>' }]).length).toBe(1);
 });

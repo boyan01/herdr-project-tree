@@ -153,6 +153,33 @@ export function rows(items, working) {
   return out;
 }
 
+/** One line, cut where it is `columns` wide; a Chinese character takes two. */
+function glance(text, columns) {
+  const line = oneLine(text.slice(0, 1000), 1000);
+  let i = 0;
+  for (const c of line) {
+    if ((columns -= c > "\u2e7f" ? 2 : 1) < 0) return line.slice(0, i) + "…";
+    i += c.length;
+  }
+  return line;
+}
+
+/** Each message of the person's own with the reply its turn ended on, as plain text to glance at;
+ *  `size`, 0 to 1, is how much was said in it beside the long ones. */
+export function turns(items) {
+  const out = [];
+  for (const it of items) {
+    if (it.kind === "user" && !sender(it.text)) out.push({ id: it.id, text: glance(userText(it.text), 90) || "Image", reply: "", length: it.text?.length ?? 0 });
+    else if (it.kind === "assistant" && it.text?.trim() && out.length) {
+      out.at(-1).reply = it.text;
+      out.at(-1).length += it.text.length;
+    }
+  }
+  const lengths = out.map((x) => x.length).sort((a, b) => a - b), long = lengths[Math.floor(lengths.length * 0.9)] || 1; // one huge turn would dwarf the rest
+  const bare = (s) => s.replace(/^\s*(?:`{3,}.*|[-|: ]+$|#+ |> |[-*] )/gm, "").replace(/\*\*|`|\[([^\]]*)\]\([^)]*\)/g, "$1");
+  return out.map((x) => ({ id: x.id, text: x.text, size: Math.min(1, Math.sqrt(x.length / long)), reply: glance(bare(x.reply.slice(0, 1000)), 145) }));
+}
+
 /** When the turn under way began, ms since the epoch; null when unknown. */
 export function turnStart(items) {
   for (let i = items.length - 1; i >= 0; i--) if (items[i].kind === "user" && !items[i].queued) return at(items[i]) || null;

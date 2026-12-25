@@ -44,7 +44,9 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   always show, those a tool read under its folded line and those a message names by path with
   the message; a click opens them large (`mods/image-view`: click, pinch, mouse wheel or +/- zoom, drag
   moves, arrow keys page, Cmd+C copies). Small ones are copies scaled with `sips` (`scaled.sh`). A
-  finished turn ends with Copy, the time and "Worked for …". Above the composer: open tasks,
+  finished turn ends with Copy, the time and "Worked for …". At the left edge, a faint line for each message the
+  person sent (from three on; longer for a longer turn, 300px at most, then they scroll): pointed at,
+  it shows the message and the reply; clicked, the chat goes there. Above the composer: open tasks,
   what the agent is doing now with Stop, and, when it is `blocked`, its question with the
   choices to click. The composer takes files and pasted images, Enter sends, "/" lists commands
   and skills. The terminal stays alive across switches.
