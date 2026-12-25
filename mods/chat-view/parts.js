@@ -12,14 +12,11 @@ const MAX_LINES = 200;
 const clip = (s, n = 6000) => (s.length > n ? s.slice(0, n) + "\n…" : s);
 
 /** A Markdown fence no run of backticks inside `code` can close. */
-function fenced(code, lang) {
+function fenced(code) {
   const longest = Math.max(2, ...(code.match(/`+/g) ?? []).map((r) => r.length));
   const fence = "`".repeat(longest + 1);
-  return `${fence}${lang}\n${code}\n${fence}`;
+  return `${fence}\n${code}\n${fence}`;
 }
-
-const codeBlock = (id, code, lang) =>
-  div().w_full().text_size(12).child(TextView.markdown(id, fenced(clip(code), lang)).selectable(true));
 
 const diff = (t, id, before, after) => changes(t, id, lineDiff(before ?? "", after ?? ""));
 const patch = (t, id, text) => changes(t, id, text.split("\n").map((l) => (/^[-+]/.test(l) ? { op: l[0], text: l.slice(1) } : { op: " ", text: l.replace(/^ /, "") })));
@@ -47,14 +44,16 @@ export function todoList(t, id, todos, working) {
   }));
 }
 
-export function toolDetail(t, id, tool) {
+/** `copyable(id, text, child)` puts a copy button on what can be copied. */
+export function toolDetail(t, id, tool, copyable) {
+  const codeBlock = (key, code) => copyable(key, code, div().w_full().text_size(12).child(TextView.markdown(key, fenced(clip(code))).selectable(true)));
   const input = tool.input ?? {}, path = input.file_path ?? input.path;
   const body = v_flex().w_full().gap(6);
-  if (typeof input.command === "string") body.child(codeBlock(`${id}-cmd`, input.command, "bash"));
-  else if (typeof input.input === "string") body.child(/^\*\*\* \w+ File: /m.test(input.input) ? patch(t, `${id}-patch`, input.input) : codeBlock(`${id}-in`, input.input, "js"));
+  if (typeof input.command === "string") body.child(codeBlock(`${id}-cmd`, input.command));
+  else if (typeof input.input === "string") body.child(/^\*\*\* \w+ File: /m.test(input.input) ? patch(t, `${id}-patch`, input.input) : codeBlock(`${id}-in`, input.input));
   else if (tool.name === "Edit") body.child(diff(t, `${id}-diff`, input.old_string, input.new_string));
   else if (tool.name === "MultiEdit") body.children((input.edits ?? []).map((e, i) => diff(t, `${id}-diff${i}`, e.old_string, e.new_string)));
-  else if (tool.name === "Write") body.child(codeBlock(`${id}-file`, input.content ?? "", /\.(\w+)$/.exec(path ?? "")?.[1] ?? "text"));
+  else if (tool.name === "Write") body.child(codeBlock(`${id}-file`, input.content ?? ""));
   else if (isTodo(tool.name)) return body.child(todoList(t, id, (input.todos ?? input.plan ?? input.steps ?? []).map((x) => ({ ...x, content: x.content ?? x.step ?? x.title })), false));
   else {
     body.children(Object.entries(input).filter(([, v]) => v !== null && v !== "" && v !== tool.summary).map(([k, v]) =>
@@ -64,8 +63,8 @@ export function toolDetail(t, id, tool) {
   }
   if (path && path !== tool.summary) body.child(div().font_family(mono()).text_size(11).text_color(t.muted).child(path));
   if (tool.result) {
-    body.child(div().id(`${id}-result`).w_full().max_h(260).overflow_y_scrollbar().rounded(8).bg(t.surface).px(10).py(8)
-      .font_family(mono()).text_size(11.5).text_color(tool.is_error ? t.blocked : t.muted).child(clip(tool.result)));
+    body.child(copyable(`${id}-out`, tool.result, div().id(`${id}-result`).w_full().max_h(260).overflow_y_scrollbar().rounded(8).bg(t.surface).px(10).py(8)
+      .font_family(mono()).text_size(11.5).text_color(tool.is_error ? t.blocked : t.muted).child(clip(tool.result))));
   }
   return body;
 }

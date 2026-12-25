@@ -46,10 +46,13 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   moves, arrow keys page, Cmd+C copies). Small ones are copies scaled with `sips` (`scaled.sh`). A
   finished turn ends with Copy, the time and "Worked for …". At the left edge, a faint line for each message the
   person sent (from three on; longer for a longer turn, 300px at most, then they scroll): pointed at,
-  it shows the message and the reply; clicked, the chat goes there. Above the composer: open tasks,
-  what the agent is doing now with Stop, and, when it is `blocked`, its question with the
-  choices to click. The composer takes files and pasted images, Enter sends, "/" lists commands
-  and skills. The terminal stays alive across switches.
+  it shows the message and the reply; clicked, the chat goes there. A code block, a
+  table (as Markdown), a command and its output each show a copy button at the top right while
+  pointed at. Above the composer: open tasks, and a pill with what the agent is doing now and
+  Stop, or, when it is `blocked`, a card edged in `blocked` with its question and the choices to
+  click. They slide open and shut (220ms) and a chat at its end moves up and down with them.
+  The composer is one box, the text above and attach, model, branch, context and send below; it
+  takes files and pasted images, Enter sends, "/" lists commands and skills over the chat. The terminal stays alive across switches.
 - **Status bar** (28px): machine, branch, agent count and how many need you; on the right
   "Copy reply" (when the focused pane runs an agent) and the command palette hint.
 

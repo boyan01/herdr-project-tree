@@ -208,6 +208,35 @@ export const sender = (text) => /^\s*<hc from="([^"]*)"/.exec(text ?? "")?.[1] ?
 export const imagePaths = (text) =>
   [...new Set((text ?? "").replace(/^(`{3,}|~{3,})[\s\S]*?^\1/gm, "").match(/(?<![\w:/.])(?:~|\/[^\s`"'<>()|:*，。；：、！？（）【】「」“”\/]+)\/[^\s`"'<>()|:*，。；：、！？（）【】「」“”]*\.(?:png|jpe?g|gif|webp)\b/gi) ?? [])];
 
+/** A message's Markdown cut where a code block or a table stands on its own, for those to be
+ *  copied alone: [{kind: "text" | "code" | "table", source, copy, lang}]. */
+export function pieces(text) {
+  const out = [], lines = text.split("\n");
+  const add = (kind, from, to, more = {}) => {
+    const source = lines.slice(from, to).join("\n");
+    if (kind !== "text" || source.trim()) out.push({ kind, source, copy: source, ...more });
+  };
+  let from = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const fence = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/.exec(lines[i]);
+    let to = i + 1, more, kind;
+    if (fence) {
+      while (to < lines.length && !(lines[to].trim().startsWith(fence[1]) && !lines[to].trim().replaceAll(fence[1][0], ""))) to++;
+      [kind, more] = ["code", { copy: lines.slice(i + 1, to).join("\n"), lang: fence[2] }];
+      to = Math.min(lines.length, to + 1); // one still being written has no end yet
+    } else if (/^ {0,3}\|/.test(lines[i]) && /^[\s|:-]*-[\s|:-]*$/.test(lines[to] ?? "")) {
+      while (/^ {0,3}\|/.test(lines[to] ?? "")) to++;
+      kind = "table";
+    } else continue;
+    add("text", from, i);
+    add(kind, i, to, more);
+    from = to;
+    i = to - 1;
+  }
+  add("text", from, lines.length);
+  return out;
+}
+
 /** Markdown the way this app draws it best: a language on a fence only adds an empty line, and
  *  a <br> in a table shows as written. */
 export const plainFences = (text) => text.replace(/^(\s*(?:`{3,}|~{3,}))[^\n`]+$/gm, "$1").replace(/^\|.*<br.*$/gim, (row) => row.replace(/<br\s*\/?>/gi, " "));

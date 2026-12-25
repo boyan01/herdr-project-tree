@@ -7,7 +7,7 @@ import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from 
 import { spaces, panes, terminals, focused, run, theme, layout, window, checking, notify, openOverlay, home, pickFiles, settings } from "herdr";
 import * as source from "./source.js";
 import { parsePrompt, samePrompt, isSameQuestion, isFreeText, rowOfOption, stepsTo, moveKeys } from "./prompt.js";
-import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, toolSummary, shorten, elapsed, modelName, tokens, turns, turnStart, userText, sender, isAsk, imagePaths, plainFences } from "./turns.js";
+import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, toolSummary, shorten, elapsed, modelName, tokens, turns, turnStart, userText, sender, isAsk, imagePaths, pieces, plainFences } from "./turns.js";
 import { icon, spinner, mono, toolDetail, todoList, picture } from "./parts.js";
 
 const WIDTH = 780;
@@ -18,6 +18,7 @@ const MOST = 120; // rows drawn at once: a redraw takes about 0.15 ms each, and 
 const LIVE_TAIL = 4;
 const FONT = ".SystemUIFont"; // the app's own has no bold: **emphasis** would not show
 const TURNS = 80; // of the person's messages, read ahead for the lines at the side
+const MOVE = 220; // ms, for what stands above the composer to open or close
 const RAIL = 300, GAP = 9; // the height those lines take at most, and each of them
 const STRIP = 6; // pictures shown under folded steps
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -48,7 +49,6 @@ const showTerminal = () => run("layout.select", { stack: "main-stack", child: "m
 const words = (e) => String(e?.message ?? e);
 const squash = (s) => (s ?? "").replace(/\s+/g, " ").trim();
 const base = (path) => path.split("/").pop();
-const tilde = (path) => (path?.startsWith(home()) ? "~" + path.slice(home().length) : path ?? "");
 
 /** The row with this id. A run of steps is named after its first, which older messages can change. */
 const place = (groups, id) => (id ? groups.findIndex((r) => r.id === id || r.items?.some((it) => `steps-${it.id}` === id)) : -1);
@@ -79,6 +79,11 @@ export default class ChatView extends View {
     this.grouped = {}; // what `groups` and `marks` were made from
     this.marks = []; // turns(), one line each at the side
     this.railAt = Infinity; // the first line shown of them
+    this.panel = { kind: null, was: null, at: 0 }; // what stands above the composer: "question", "working" or nothing
+    this.sizes = {}; // the heights of what can stand there
+    this.slot = null; // the height they are given; null until first known
+    this.hold = null; // while that moves: {height, free, until}, see lift()
+    this.status = null;
     this.heights = new Map(); // row id -> its height
     this.mark = this.hovered = null; // the ids of the turn in view, and of the line pointed at
     this.scaled = new Map(); // "height path" -> source.scaled()
@@ -91,6 +96,8 @@ export default class ChatView extends View {
     this.input.set_auto_grow(1, 9);
     this.input.on("change", (_e, cx) => { this.pick = 0; this.loadCommands(cx); cx.notify(); });
     this.input.on("submit", (e, cx) => { if (!e.shift) this.submit(cx, true, !e.secondary); });
+    this.input.on("focus", (_e, cx) => { this.focused = true; cx.notify(); });
+    this.input.on("blur", (_e, cx) => { this.focused = false; cx.notify(); });
     this.input.on("paste_other", (_e, cx) => this.pasteImage(cx));
     if (checking()) return;
     // The text area binds these keys itself, so on_key_down never hears them.
@@ -98,7 +105,7 @@ export default class ChatView extends View {
     cx.spawn(() => source.preparePictures());
     cx.timer.every(1000, (cx) => this.tick(cx));
     // Reads what the app already has in memory, so often is cheap; switching waits for it.
-    cx.timer.every(100, (cx) => { this.sync(cx); this.extend(cx); this.markTurn(cx); this.scaleSome(cx); });
+    cx.timer.every(100, (cx) => { this.sync(cx); this.settleDock(cx); this.extend(cx); this.markTurn(cx); this.scaleSome(cx); });
   }
 
   // ---- which conversation, and following it ----
@@ -115,7 +122,9 @@ export default class ChatView extends View {
       if (!this.chats.has(terminal)) this.chats.set(terminal, newChat());
       this.chat = this.chats.get(terminal);
       this.input.set_value(this.chat.draft);
-      this.prompt = this.answering = this.mark = this.hovered = null;
+      this.prompt = this.answering = this.mark = this.hovered = this.slot = this.hold = null;
+      this.panel = { kind: null, was: null, at: 0 };
+      this.sizes = {};
       this.heights.clear();
       this.railAt = Infinity;
       this.stopping = 0;
@@ -420,7 +429,6 @@ export default class ChatView extends View {
         const next = parsePrompt(await source.screen(terminal));
         if (terminal === this.terminal && !samePrompt(next, this.prompt)) {
           this.prompt = next;
-          if (this.stuck()) this.toBottom(cx);
         }
       } catch (e) { console.warn("chat-view prompt", words(e)); }
       this.reading = false;
@@ -494,7 +502,22 @@ export default class ChatView extends View {
   }
 
   markdown(t, id, text, size = 13.8, color = t.foreground) {
-    return div().w_full().text_size(size).line_height(1.65).text_color(color).child(TextView.markdown(id, plainFences(text)).selectable(true).raw_html(false));
+    const view = (key, source) => TextView.markdown(key, plainFences(source)).selectable(true).raw_html(false), parts = pieces(text);
+    const box = v_flex().w_full().gap(10).text_size(size).line_height(1.65).text_color(color);
+    if (parts.length < 2 && parts[0]?.kind !== "code" && parts[0]?.kind !== "table") return box.child(view(id, text));
+    return box.children(parts.map((p, i) => (p.kind === "text" ? div().w_full().child(view(`${id}-${i}`, p.source)) : this.copyable(t, `${id}-${i}`, p.copy, view(`${id}-${i}`, p.source), p.lang))));
+  }
+
+  /** `child` with a button to copy `text`, shown while the pointer is on it. */
+  copyable(t, id, text, child, lang) {
+    const done = this.copied === id, shown = done || this.pointed === id;
+    return div().id(`${id}-box`).relative().w_full()
+      .on_hover((on, cx) => { if (on) this.pointed = id; else if (this.pointed === id) this.pointed = null; cx.notify(); })
+      .child(child)
+      .child(h_flex().absolute().top(6).right(6).gap(7).items_center().text_size(11).line_height(1).text_color(t.muted).opacity(shown ? 1 : 0).transition("opacity", { duration: 150, easing: "ease-out" })
+        .when(Boolean(lang), (el) => el.child(div().child(lang)))
+        .child(h_flex().id(`${id}-copy`).size(24).items_center().justify_center().rounded(7).bg(t.raised).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(done ? "Copied" : "Copy")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.copy(id, text, cx); }).child(icon(done ? "check" : "copy", 12, done ? t.done : t.muted))));
   }
 
   // Pictures a message names by path are shown with it, once known to exist. One named
@@ -592,7 +615,7 @@ export default class ChatView extends View {
         .child(div().flex_none().text_size(12.5).font_medium().text_color(tool.is_error ? t.blocked : t.muted).child(toolName(tool.name)))
         .child(div().flex_1().min_w(0).truncate().font_family(mono()).text_size(11.5).text_color(t.muted).child(toolSummary(tool)))
         .child(state))
-      .when(open, (el) => el.child(div().w_full().pl(26).pr(7).pt(3).pb(6).child(toolDetail(t, id, tool))))
+      .when(open, (el) => el.child(div().w_full().pl(26).pr(7).pt(3).pb(6).child(toolDetail(t, id, tool, (key, text, child) => this.copyable(t, key, text, child)))))
       .when(pictures.length > 0, (el) => el.child(div().w_full().pl(26).py(4).child(this.strip(id, pictures, 160))));
   }
 
@@ -720,7 +743,7 @@ export default class ChatView extends View {
     const most = Math.max(0, marks.length - room), now = marks.findIndex((m) => m.id === this.mark), over = marks.findIndex((m) => m.id === this.hovered);
     if (over < 0 && now >= 0 && (now < this.railAt + 3 || now >= this.railAt + room - 3)) this.railAt = now - Math.floor(room / 2);
     const from = Math.round(this.railAt = Math.max(0, Math.min(most, this.railAt))), shown = marks.slice(from, from + room), top = (height - shown.length * GAP) / 2;
-    const lines = v_flex().id("rail").absolute().left(0).top(top)
+    const lines = v_flex().absolute().left(0).top(0).h_full().justify_center().child(v_flex().id("rail")
       .on_scroll_wheel((e, cx) => {
         if (!most) return;
         cx.stop_propagation();
@@ -734,7 +757,7 @@ export default class ChatView extends View {
           .on_click((_e, cx) => this.jump(m.id, cx))
           .child(div().h(lit ? 2 : 1.5).w(5 + 14 * m.size + (lit ? 4 : 0)).rounded(1).bg(lit ? t.foreground : t.muted)
             .opacity((from + i === over ? 1 : lit ? 0.75 : 0.45) * Math.min(1, (edge + 1) / 4)));
-      }));
+      })));
     const m = marks[over];
     if (!m || over < from || over >= from + room) return [lines];
     return [lines, v_flex().absolute().left(38).top(Math.max(10, Math.min(height - 150, top + (over - from + 0.5) * GAP - 48))).w(360).px(14).py(11).gap(6).rounded(12).bg(t.raised).border_1().border_color(t.border).shadow_lg()
@@ -744,23 +767,82 @@ export default class ChatView extends View {
 
   // ---- drawing: above and in the composer ----
 
-  card(t, id) { return v_flex().id(id).w_full().rounded(14).bg(t.surface).border_1().border_color(t.border); }
+  card(t, id) { return v_flex().id(id).w_full().rounded(16).bg(t.surface).border_1().border_color(t.border); }
 
   smallButton(t, id, label, action, primary = false) {
-    return h_flex().id(id).h(26).px(11).gap(6).flex_none().items_center().rounded(13).cursor_pointer().text_size(12).font_medium()
-      .bg(primary ? t.solid : t.surface).text_color(primary ? t.solid_foreground : t.foreground)
+    return h_flex().id(id).h(26).px(12).gap(6).flex_none().items_center().rounded(13).cursor_pointer().text_size(12).font_medium().border_1()
+      .border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.surface).text_color(primary ? t.solid_foreground : t.foreground)
       .hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover))).on_click(action).child(label);
+  }
+
+  /** Which panel stands above the composer. A question waits a moment to be read, so as not to open empty. */
+  wanted(pane) {
+    if (pane.status !== "blocked") return pane.status === "working" ? "working" : null;
+    if (this.prompt || Date.now() - this.blockedAt > 1500) return "question";
+    return this.panel.kind;
+  }
+
+  // Tasks and a panel, in a drawer that opens and closes natively. A closing panel is
+  // drawn until it is out of sight.
+  drawer(t, pane) {
+    const kind = this.wanted(pane), now = Date.now(), working = pane.status === "working";
+    if (kind !== this.panel.kind) this.panel = { kind, was: this.panel.kind, at: now };
+    if (this.prompt) this.asked = this.prompt;
+    const leaving = !kind && now - this.panel.at < MOVE + 100 ? this.panel.was : null, shown = kind ?? leaving;
+    // The terminal is in the id because a size is told once: sync() forgets the sizes, and the same element would not tell again.
+    const part = (name, child, fades) => v_flex().id(`part-${this.terminal}-${name}`).flex_none().w_full().pb(8)
+      .on_size_change((size, cx) => { this.sizes[name] = size.height / (settings().zoom ?? 1); cx.notify(); })
+      .opacity(fades && (this.sizes[name] === undefined || name === leaving) ? 0 : 1).transition("opacity", { duration: MOVE, easing: "ease-out" }).child(child);
+    const todos = this.todos(t, working), parts = [];
+    if (todos) parts.push(part("todos", todos, true));
+    else delete this.sizes.todos;
+    if (shown) parts.push(part(shown, shown === "question" ? this.question(t, this.prompt ?? (leaving ? this.asked : null)) : this.workingBar(t), true));
+    for (const name of ["question", "working"]) if (name !== shown) delete this.sizes[name];
+    const height = (this.sizes.todos ?? 0) + (kind ? this.sizes[kind] ?? (this.panel.was ? this.slot ?? 0 : 0) : 0);
+    this.lift(height);
+    return v_flex().id(`drawer-${this.terminal}`).w_full().flex_none().overflow_hidden().h(height)
+      .when(!this.hidden, (el) => el.transition("height", { duration: MOVE, easing: "ease-out" })).children(parts);
+  }
+
+  // The drawer's height goes from what it was to `height`. With the chat at its end, the list
+  // must move with it: it lies on the drawer's edge, and until that has come to rest it is as
+  // tall as the room at its largest, so its text only moves and is not laid out again.
+  lift(height) {
+    const was = this.slot;
+    if (was === height) return;
+    this.slot = height;
+    if (was === null || this.hidden || !this.stuck()) return;
+    const free = this.hold?.free ?? this.scroll.viewport_size().height + was;
+    this.hold = { free, height: Math.max(this.hold?.height ?? 0, free - Math.min(was, height)), until: Date.now() + MOVE + 40 };
+  }
+
+  settleDock(cx) {
+    const status = this.following ? chatPane()?.status ?? null : null;
+    if (status !== this.status) {
+      this.status = status;
+      if (status === "blocked") { this.blockedAt = Date.now(); this.readPrompt(cx); }
+      cx.notify();
+    }
+    if (this.hold && Date.now() > this.hold.until) {
+      const end = this.stuck();
+      this.hold = null;
+      if (end) this.toBottom(cx);
+      else cx.notify();
+    } else if (!this.panel.kind && this.panel.was && Date.now() - this.panel.at > MOVE + 100) {
+      this.panel.was = null; // gone
+      cx.notify();
+    }
   }
 
   workingBar(t) {
     const from = turnStart(this.chat.items), stopping = Date.now() - this.stopping < 6000;
-    const now = this.chat.items.at(-1), 
-      doing = !this.stuck() && now?.kind === "tool" && !now.tool.done ? toolSummary(now.tool) || toolName(now.tool.name) : "Working…"; // in sight, the step says it itself
-    return this.card(t, "working").child(h_flex().w_full().h(38).pl(14).pr(6).gap(9).items_center().text_size(12.8).text_color(t.muted)
+    const now = this.chat.items.at(-1);
+    const doing = !this.stuck() && now?.kind === "tool" && !now.tool.done ? toolSummary(now.tool) || toolName(now.tool.name) : "Working…"; // in sight, the step says it itself
+    return h_flex().id("working").w_full().h(38).pl(14).pr(5).gap(9).items_center().rounded(19).bg(t.surface).border_1().border_color(t.border).text_size(12.8).text_color(t.foreground)
       .child(spinner(13, t.working))
-      .child(div().flex_1().min_w(0).truncate().child(stopping ? "Stopping…" : doing))
+      .child(div().id("doing").flex_1().min_w(0).truncate().loop("opacity", { from: 0.55, to: 1, period: 2000 }).child(stopping ? "Stopping…" : doing))
       .when(Boolean(from), (el) => el.child(div().flex_none().text_size(12).text_color(t.muted).child(elapsed((Date.now() - from) / 1000))))
-      .child(this.smallButton(t, "stop", h_flex().gap(6).items_center().child(div().size(7).rounded(1.5).bg(t.foreground)).child("Stop"), (_e, cx) => { if (!stopping) this.stop(cx); })));
+      .child(this.smallButton(t, "stop", h_flex().gap(6).items_center().child(div().size(7).rounded(1.5).bg(t.foreground)).child("Stop"), (_e, cx) => { if (!stopping) this.stop(cx); }));
   }
 
   todos(t, working) {
@@ -782,40 +864,41 @@ export default class ChatView extends View {
     return last && isAsk(last) && !last.tool.done ? last : null;
   }
 
-  question(t) {
-    const p = this.prompt;
+  question(t, p) {
     // The session has what the screen leaves out of a question: each choice's description.
     const asked = this.asking()?.tool.input?.questions?.find((q) => p && squash(q.question) === squash(p.question));
     const about = (o) => asked?.options?.find((x) => x.label === o.label)?.description;
-    const c = asked ? null : p?.context;
-    const box = this.card(t, "question").p(6).gap(4)
-      .child(h_flex().w_full().pl(10).pr(4).pt(5).gap(8).items_start()
-        .child(div().flex_1().min_w(0).text_size(13.8).font_medium().text_color(t.foreground).child(p?.question ?? `${this.agentName()} is waiting for you`))
-        .child(div().id("question-tui").p(4).rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Show terminal").on_click(showTerminal).child(icon("terminal", 13, t.muted))));
+    const c = asked ? null : p?.context, command = c?.command ?? c?.raw;
+    const box = this.card(t, "question").p(7).gap(6).border_color(/** @type {any} */ (t.blocked + "66"))
+      .child(h_flex().w_full().h(24).pl(9).pr(2).gap(7).items_center().text_size(12).text_color(t.muted)
+        .child(div().id("question-dot").size(7).flex_none().rounded(4).bg(t.blocked).loop("opacity", { from: 0.4, to: 1, period: 1600 }))
+        .child(div().flex_1().min_w(0).truncate().child(`${this.agentName()} is waiting for you`))
+        .child(h_flex().id("question-tui").h(24).px(7).gap(5).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(showTerminal).child(icon("terminal", 12, t.muted)).child("Terminal")));
     if (!p) {
-      return box.child(h_flex().w_full().pl(10).pr(4).pb(4).gap(12).items_center()
-        .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child("The question can't be read from the screen yet."))
+      return box.child(h_flex().w_full().pl(9).pr(3).pb(3).gap(12).items_center()
+        .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child("The question can't be read from the screen yet."))
         .child(this.smallButton(t, "question-open", "Open terminal", showTerminal, true)));
     }
-    const command = c?.command ?? c?.raw;
+    box.child(div().w_full().px(9).pb(2).text_size(14).line_height(1.45).font_semibold().text_color(t.foreground).child(p.question));
     if (c) {
-      box.child(v_flex().w_full().px(10).pb(4).gap(5).text_size(12.3).text_color(t.muted)
+      box.child(v_flex().w_full().px(9).pb(3).gap(6).text_size(12.3).text_color(t.muted)
         .when(Boolean(c.title), (el) => el.child(c.title))
         .children((c.detail ?? []).map((d) => div().child(d)))
-        .when(Boolean(command), (el) => el.child(div().id("question-cmd").w_full().max_h(220).overflow_y_scrollbar().rounded(8).bg(t.background).px(10).py(8).font_family(mono()).text_size(12).text_color(t.foreground).child(command ?? "")))
+        .when(Boolean(command), (el) => el.child(div().id("question-cmd").w_full().max_h(200).overflow_y_scrollbar().rounded(9).bg(t.background).border_1().border_color(t.border).px(11).py(9).font_family(mono()).text_size(12).line_height(1.5).text_color(t.foreground).child(command ?? "")))
         .children((c.notes ?? []).map((n) => h_flex().gap(6).items_start().child(div().pt(3).child(icon("alert", 11, t.blocked))).child(div().flex_1().min_w(0).child(n)))));
     }
-    box.child(v_flex().id("question-options").w_full().max_h(290).overflow_y_scrollbar().children(p.options.map((o, i) =>
-      h_flex().id(`option-${i}`).w_full().min_h(34).px(10).py(6).gap(10).items_center().rounded(8).cursor_pointer().text_size(13.5)
-        .when(o.selected, (el) => el.bg(t.hover)).hover((s) => s.bg(t.selected))
+    const chip = (o, i) => h_flex().size(20).flex_none().items_center().justify_center().rounded(6).border_1().border_color(o.selected ? t.muted : t.border).text_size(11.5).text_color(o.selected ? t.foreground : t.muted)
+      .child(this.answering === i ? spinner(11, t.muted) : o.number);
+    box.child(v_flex().id("question-options").w_full().max_h(290).overflow_y_scrollbar().gap(2).children(p.options.map((o, i) =>
+      h_flex().id(`option-${i}`).w_full().flex_none().min_h(36).px(9).py(7).gap(10).items_center().rounded(10).cursor_pointer().text_size(13.5)
+        .when(o.selected, (el) => el.bg(t.hover)).hover((s) => s.bg(t.selected)).when(this.answering !== null && this.answering !== i, (el) => el.opacity(0.5))
         .on_click((_e, cx) => this.chooseOption(cx, p, i))
-        .child(div().w(14).flex_none().text_size(12).text_color(t.muted).child(o.number))
-        .when(o.checked !== null, (el) => el.child(icon(o.checked ? "square-check" : "square", 13, o.checked ? t.accent : t.muted)))
+        .child(chip(o, i))
+        .when(o.checked !== null, (el) => el.child(icon(o.checked ? "square-check" : "square", 14, o.checked ? t.accent : t.muted)))
         .child(div().flex_1().min_w(0).text_color(t.foreground).child(o.label)
-          .when(Boolean(about(o)), (el) => el.child(div().text_size(12).text_color(t.muted).child(about(o) ?? ""))))
-        .when(this.answering === i, (el) => el.child(spinner(12, t.muted))))));
+          .when(Boolean(about(o)), (el) => el.child(div().text_size(12).line_height(1.45).text_color(t.muted).child(about(o) ?? "")))))));
     if (p.submit) {
-      box.child(h_flex().w_full().justify_end().p(4).child(this.smallButton(t, "question-submit", p.submit.label, (_e, cx) => this.answer(cx, "submit", p, (now) => {
+      box.child(h_flex().w_full().justify_end().px(3).pb(2).child(this.smallButton(t, "question-submit", p.submit.label, (_e, cx) => this.answer(cx, "submit", p, (now) => {
         const n = now.submit && stepsTo(now, now.submit.row);
         return typeof n === "number" ? [[...moveKeys(n), "enter"]] : [];
       }), true)));
@@ -826,7 +909,7 @@ export default class ChatView extends View {
   slash(t) {
     const list = this.matches();
     if (!list.length) return null;
-    return this.card(t, "slash").p(5).children(list.map((c, i) =>
+    return this.card(t, "slash").absolute().left(0).bottom("100%").mb(8).bg(t.popover).shadow_lg().p(5).children(list.map((c, i) =>
       h_flex().id(`slash-${c.name}`).w_full().h(30).px(9).gap(10).items_center().rounded(8).cursor_pointer()
         .when(i === this.pick, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose(c, cx))
         .child(div().flex_none().text_size(12.8).text_color(t.foreground).child(`/${c.name}`))
@@ -839,35 +922,32 @@ export default class ChatView extends View {
     cx.notify();
   }
 
-  composer(t) {
-    const { files } = this.chat, ready = Boolean(this.input.value().trim() || files.length);
-    const round = (id, name, tip, color, action) => h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(13).cursor_pointer().tooltip(tip).hover((h) => h.bg(t.hover)).on_click(action).child(icon(name, 14, color));
-    return this.card(t, "composer").when(this.matches().length > 0, (el) => el.key_context("ChatSlash")
+  // The text, and under it a row with the rest: files, what the agent runs on, Send.
+  composer(t, pane) {
+    const { files, settings: s } = this.chat, ready = Boolean(this.input.value().trim() || files.length), branch = pane.branch ?? s?.gitBranch;
+    const fact = (name, text) => h_flex().min_w(0).gap(5).items_center().child(icon(name, 11, t.dim)).child(div().min_w(0).truncate().child(text));
+    return this.card(t, "composer").shadow_sm().when(this.focused, (el) => el.border_color(t.input)).when(this.matches().length > 0, (el) => el.key_context("ChatSlash")
       .on_action("chat-slash-up", (_e, cx) => this.step(-1, cx)).on_action("chat-slash-down", (_e, cx) => this.step(1, cx))
       .on_action("chat-slash-tab", (_e, cx) => this.choose(this.matches()[this.pick], cx))).on_drop((e, cx) => this.attach(e.paths, cx))
-      .when(files.length > 0, (el) => el.child(h_flex().w_full().flex_wrap().px(11).pt(10).gap(7).children(files.map((f, i) =>
-        h_flex().id(`file-${i}`).max_w(240).h(IMAGE.test(f) ? 52 : 28).pl(IMAGE.test(f) ? 4 : 9).pr(5).gap(7).items_center().rounded(8).bg(t.raised).text_size(12).text_color(t.muted)
+      .on_size_change((_size, cx) => { if (this.stuck()) this.toBottom(cx); })
+      .when(files.length > 0, (el) => el.child(h_flex().w_full().flex_wrap().px(12).pt(12).gap(7).children(files.map((f, i) =>
+        h_flex().id(`file-${i}`).max_w(240).h(IMAGE.test(f) ? 52 : 28).pl(IMAGE.test(f) ? 4 : 9).pr(5).gap(7).items_center().rounded(9).bg(t.raised).text_size(12).text_color(t.muted)
           .child(IMAGE.test(f) ? this.picture(`thumb-${i}`, f, 44) : icon("file-text", 12, t.muted))
           .child(div().min_w(0).truncate().child(base(f)))
           .child(div().id(`file-x-${i}`).p(3).rounded(5).cursor_pointer().hover((h) => h.bg(t.hover)).on_click((_e, cx) => { this.chat.files = files.filter((x) => x !== f); cx.notify(); }).child(icon("x", 11, t.muted)))))))
-      .child(h_flex().w_full().p(7).gap(6).items_end()
-        .child(round("attach", "paperclip", "Attach files", t.muted, (_e, cx) => cx.spawn(async (cx) => {
-          try { this.attach((await pickFiles({ prompt: "Attach", multiple: true })) ?? [], cx); } catch (e) { this.failed("Couldn't pick files", e); }
-        })))
-        .child(Textarea.new(this.input).flex_1().min_w(0).py(3).bg(t.surface).text_color(t.foreground).text_size(13.8))
-        .child(h_flex().id("send").size(26).flex_none().items_center().justify_center().rounded(13).cursor_pointer().tooltip("Send (Enter, Shift+Enter for a new line)")
-          .bg(ready ? t.foreground : t.raised).when(ready, (el) => el.hover((h) => h.opacity(0.85))).on_click((_e, cx) => this.submit(cx)).child(icon("arrow-up", 14, ready ? t.background : t.dim))));
-  }
-
-  facts(t, pane) {
-    const s = this.chat.settings, fact = (name, text) => h_flex().min_w(0).gap(4).items_center().child(icon(name, 11, t.dim)).child(div().min_w(0).truncate().child(text));
-    const branch = pane.branch ?? s?.gitBranch;
-    return h_flex().w_full().h(22).px(6).gap(12).items_center().text_size(11.5).text_color(t.muted)
-      .when(Boolean(s?.model), (el) => el.child(fact("sparkles", `${modelName(s.model)}${s.effort ? ` · ${s.effort}` : ""}`)))
-      .child(fact("folder", tilde(pane.cwd)))
-      .when(Boolean(branch) && branch !== "HEAD", (el) => el.child(fact("git-branch", branch)))
-      .child(div().flex_1())
-      .when(Boolean(s?.contextTokens), (el) => el.child(div().flex_none().child(`${tokens(s.contextTokens ?? 0)} context`)));
+      .child(div().id("composer-text").w_full().px(14).pt(11).pb(3).on_click(() => this.input.focus())
+        .child(Textarea.new(this.input).w_full().bg(t.surface).text_color(t.foreground).text_size(14)))
+      .child(h_flex().w_full().h(40).pl(7).pr(7).gap(12).items_center().text_size(11.8).text_color(t.muted)
+        .child(h_flex().id("attach").size(28).flex_none().items_center().justify_center().rounded(14).cursor_pointer().tooltip("Attach files").hover((h) => h.bg(t.hover)).child(icon("paperclip", 14, t.muted))
+          .on_click((_e, cx) => cx.spawn(async (cx) => {
+            try { this.attach((await pickFiles({ prompt: "Attach", multiple: true })) ?? [], cx); } catch (e) { this.failed("Couldn't pick files", e); }
+          })))
+        .when(Boolean(s?.model), (el) => el.child(fact("sparkles", `${modelName(s.model)}${s.effort ? ` · ${s.effort}` : ""}`)))
+        .when(Boolean(branch) && branch !== "HEAD", (el) => el.child(fact("git-branch", branch)))
+        .child(div().flex_1())
+        .when(Boolean(s?.contextTokens), (el) => el.child(div().flex_none().child(`${tokens(s.contextTokens ?? 0)} context`)))
+        .child(h_flex().id("send").size(28).flex_none().items_center().justify_center().rounded(14).cursor_pointer().tooltip("Send (Enter, Shift+Enter for a new line)")
+          .bg(ready ? t.foreground : t.raised).when(ready, (el) => el.hover((h) => h.opacity(0.85))).on_click((_e, cx) => this.submit(cx)).child(icon("arrow-up", 15, ready ? t.background : t.dim))));
   }
 
   render(cx) {
@@ -878,15 +958,15 @@ export default class ChatView extends View {
         .child(this.smallButton(t, "to-tui", "Show terminal", showTerminal));
     }
     const working = pane.status === "working", blocked = pane.status === "blocked";
-    const above = [this.todos(t, working), blocked ? this.question(t) : working ? this.workingBar(t) : null, this.slash(t)].filter(Boolean);
-    const list = this.conversation(t, working || blocked);
+    const drawer = this.drawer(t, pane), list = this.conversation(t, working || blocked), slash = this.slash(t);
     return page
-      .child(div().relative().flex_1().min_h(0).w_full()
-        .child(v_flex().id("chat-scroll").size_full().when(this.hidden, (el) => el.opacity(0)).overflow_y_scrollbar().track_scroll(this.scroll).children(list))
+      .child(div().relative().flex_1().min_h(0).w_full().overflow_hidden()
+        .child(div().absolute().left(0).bottom(0).w_full().h(this.hold?.height ?? "100%")
+          .child(v_flex().id("chat-scroll").size_full().when(this.hidden, (el) => el.opacity(0)).overflow_y_scrollbar().track_scroll(this.scroll).children(list)))
         .children(this.rail(t))
         .when(!this.hidden && !this.atBottom(), (el) => el.child(h_flex().absolute().bottom(10).left(0).w_full().justify_center()
           .child(h_flex().id("to-bottom").size(30).items_center().justify_center().rounded(15).cursor_pointer().bg(t.raised).border_1().border_color(t.border).hover((s) => s.bg(t.hover))
             .tooltip("Latest").on_click((_e, cx) => this.toBottom(cx)).child(icon("chevron-down", 14, t.foreground))))))
-      .child(div().flex_none().w_full().px(16).pt(4).pb(6).child(v_flex().w_full().max_w(WIDTH + 16).mx_auto().gap(7).children(above).child(this.composer(t)).child(this.facts(t, pane))));
+      .child(div().flex_none().w_full().px(16).pt(4).pb(12).child(v_flex().w_full().max_w(WIDTH + 16).mx_auto().child(drawer).child(div().relative().w_full().child(this.composer(t, pane)).children(slash ? [slash] : []))));
   }
 }
