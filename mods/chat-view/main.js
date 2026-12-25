@@ -12,6 +12,8 @@ import { icon, spinner, mono, toolDetail, todoList, picture } from "./parts.js";
 
 const WIDTH = 780;
 const PAGE = 60;
+const OLDER = 200; // messages kept read ahead of the ones drawn
+const ROWS = 40; // rows drawn at first, and added each time the top comes near
 const LIVE_TAIL = 4;
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 const IMAGE_ROUTE = "/api/herdr/image/"; // how chat-helper names a session's own pictures
@@ -43,10 +45,13 @@ const squash = (s) => (s ?? "").replace(/\s+/g, " ").trim();
 const base = (path) => path.split("/").pop();
 const tilde = (path) => (path?.startsWith(home()) ? "~" + path.slice(home().length) : path ?? "");
 
+/** The row with this id. A run of steps is named after its first, which older messages can change. */
+const place = (groups, id) => (id ? groups.findIndex((r) => r.id === id || r.items?.some((it) => `steps-${it.id}` === id)) : -1);
+
 /** One terminal's conversation; kept while the window is open so coming back is instant. */
 const newChat = () => ({
   session: null, items: [], start: 0, end: 0, size: 0, images: "", queued: [], todos: [], settings: null,
-  phase: "loading", error: null, older: false, open: new Map(), draft: "", files: [], sending: [], todoOpen: false,
+  phase: "loading", error: null, older: false, from: null, open: new Map(), draft: "", files: [], sending: [], todoOpen: false,
 });
 
 export default class ChatView extends View {
@@ -64,7 +69,9 @@ export default class ChatView extends View {
     this.scroll = ScrollHandle.new();
     this.rowCount = 0;
     this.settling = 0;
+    this.groups = [];
     this.frames = 0;
+    this.anchor = null;
     this.rest = Infinity; // where the last scroll to the end came to lie
     this.input = TextareaState.new({ placeholder: "Message…", rows: 1 });
     this.input.set_auto_grow(1, 9);
@@ -76,7 +83,8 @@ export default class ChatView extends View {
     cx.bind_keys(["up", "down", "tab"].map((key) => ({ keystroke: key, action: `chat-slash-${key}`, context: "ChatSlash > Input" })));
     cx.spawn(() => source.preparePictures());
     cx.timer.every(1000, (cx) => this.tick(cx));
-    this.sync(cx);
+    // Reads what the app already has in memory, so often is cheap; switching waits for it.
+    cx.timer.every(100, (cx) => { this.sync(cx); this.extend(cx); });
   }
 
   // ---- which conversation, and following it ----
@@ -110,7 +118,7 @@ export default class ChatView extends View {
           const s = await source.locate(terminal);
           located = Date.now();
           if (!live()) return;
-          if (s.path !== chat.session?.path) Object.assign(chat, { session: s, items: [], start: 0, end: 0, size: 0, queued: [], todos: [], settings: null });
+          if (s.path !== chat.session?.path) Object.assign(chat, { session: s, from: null, items: [], start: 0, end: 0, size: 0, queued: [], todos: [], settings: null });
         }
         if (!chat.session.path) {
           Object.assign(chat, { phase: "empty", error: null });
@@ -140,7 +148,6 @@ export default class ChatView extends View {
   }
 
   tick(cx) {
-    this.sync(cx);
     const p = visible() ? chatPane() : null;
     if (!p) return;
     if (!this.atBottom() && this.stuck()) this.toBottom(cx);
@@ -150,20 +157,40 @@ export default class ChatView extends View {
     else this.stopping = 0;
   }
 
-  loadOlder(cx) {
-    const chat = this.chat;
-    if (chat.older || !chat.start) return;
+  // Everything is there to scroll to, but only the rows near are drawn: they grow
+  // upwards as the top comes near, from messages read ahead.
+  extend(cx) {
+    const chat = this.chat, at = this.first ?? 0;
+    if (!this.following || chat.phase !== "ready" || this.hidden) return;
+    if (chat.start > 0 && !chat.older && this.above < OLDER) this.loadOlder(cx, chat);
+    const { height } = this.scroll.viewport_size(), { y } = this.scroll.offset();
+    if (at > 0 && height && y < height * 2) {
+      this.anchor = { id: this.groups[at].id, y };
+      chat.from = this.groups[Math.max(0, at - ROWS)].id;
+      this.rest = Infinity;
+      cx.notify();
+    } else if (at < this.groups.length - ROWS * 3 && y > height * 6 && this.atBottom()) {
+      chat.from = null; // back at the end: draw little again
+      this.toBottom(cx);
+    }
+  }
+
+  loadOlder(cx, chat) {
     chat.older = true;
-    this.rest = Infinity;
-    cx.notify();
+    const { session, start } = chat;
     cx.spawn(async (cx) => {
       try {
-        const { page } = await source.read(chat.session, { limit: PAGE, before: chat.start });
-        chat.items = merge(page.items, chat.items);
-        chat.start = page.start;
-      } catch (e) { this.failed("Couldn't load earlier messages", e); }
+        const { page } = await source.read(session, { limit: OLDER, before: start });
+        if (chat.session === session && chat.start === start) {
+          chat.items = merge(page.items, chat.items);
+          chat.start = page.start;
+          cx.notify();
+        }
+      } catch (e) {
+        console.warn("chat-view older", words(e));
+        await cx.sleep(5000);
+      }
       chat.older = false;
-      cx.notify();
     });
   }
 
@@ -481,17 +508,28 @@ export default class ChatView extends View {
       .child(div().flex_1().h(1).ml(4).bg(t.border));
   }
 
+  // Rows were added above: an empty child as tall as the view, lying where the view was,
+  // takes the scroll there in the same frame, whatever height those rows turn out to have.
+  keepPlace(index) {
+    const { height } = this.scroll.viewport_size(), { y } = this.anchor;
+    this.scroll.scroll_to_item(index);
+    this.anchor = null;
+    return div().id("keep-place").flex_none().w(1).h(height).mt(y).mb(-(height + y));
+  }
+
   conversation(t, working) {
     const chat = this.chat, out = [];
     const quiet = (id, child) => out.push(this.row(id, h_flex().w_full().gap(8).items_center().text_size(12.8).text_color(t.muted).child(child), 26));
-    if (chat.start > 0) {
-      out.push(this.row("older", h_flex().w_full().justify_center().child(h_flex().id("load-older").h(26).px(12).gap(6).items_center().rounded(13).cursor_pointer()
-        .border_1().border_color(t.border).text_size(11.8).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => this.loadOlder(cx)).when(chat.older, (el) => el.child(spinner(11, t.muted))).child("Load earlier messages")), 16));
-    }
     const asking = this.prompt && this.asking(); // shown as the card instead
     const groups = rows(asking ? chat.items.slice(0, -1) : chat.items, working);
+    let first = place(groups, chat.from);
+    if (first < 0) first = Math.max(0, groups.length - ROWS);
+    if (groups.length) chat.from = groups[first].id;
+    Object.assign(this, { groups, first, above: groups.slice(0, first).reduce((n, r) => n + (r.items?.length ?? 1), 0) });
+    const anchor = this.anchor && place(groups, this.anchor.id);
     groups.forEach((r, i) => {
+      if (i < first) return;
+      if (i === anchor) out.push(this.keepPlace(out.length));
       const live = working && i === groups.length - 1;
       const body = r.type === "steps" ? this.steps(t, r, live) : r.type === "end" ? this.end(t, r) : this.item(t, r.item);
       out.push(this.row(`row-${r.id}`, body, r.type === "end" ? 8 : r.item?.kind === "user" ? 26 : 16));
@@ -632,7 +670,6 @@ export default class ChatView extends View {
 
   render(cx) {
     const t = theme(), pane = chatPane();
-    if (!checking() && visible() && (pane?.terminal ?? null) !== this.following) cx.spawn(async (cx) => this.sync(cx));
     const page = v_flex().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border);
     if (!pane) {
       return page.items_center().justify_center().gap(12).child(div().text_size(13).text_color(t.muted).child("No agent is running in this terminal"))
