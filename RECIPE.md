@@ -105,7 +105,7 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   from alma at 3ab07d1, MIT, see `LICENSE-alma`; they are maintained here, not synced. The
   icons are Lucide's.
 - `mods/image-view` (new): the dialog `mods/chat-view` opens a picture in.
-- `tests/test_parsers.py`: agent detection and viewport reply matching
+- `tests/test_parsers.py`: agent detection and viewport reply matching.
   `tests/turns.test.js`: how the chat groups a session. `tests/check.sh` runs both, checks the
   JS against Herdr's type declarations, and loads each mod, all outside the open window.
 
