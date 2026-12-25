@@ -1,5 +1,5 @@
 // bun test tests/turns.test.js
-import { expect, test } from "bun:test";
+import { guess, expect, test } from "bun:test";
 import { elapsed, imagePaths, lineDiff, merge, modelName, pieces, rows, sender, shorten, stepsSummary, toolSummary, turns, userText } from "../mods/chat-view/turns.js";
 
 const time = (s) => new Date(1.7e12 + s * 1000).toISOString();
@@ -91,4 +91,12 @@ test("code blocks and tables are cut out of a message", () => {
     ["table", "| h | i |\n|---|:-:|\n| 1 | 2 |", undefined], ["text", "c | d", undefined], ["code", "open", ""]]);
   expect(pieces(text).map((p) => p.source).join("\n")).toBe(text);
   expect(pieces("just text").length).toBe(1);
+});
+
+test("a row's height is guessed near what it is drawn at", () => {
+  const row = (kind, text) => ({ type: "item", id: "x", item: { kind, text } });
+  expect(guess(row("user", "短"))).toBe(66); // measured in the window, as are the others
+  expect(guess({ type: "end" })).toBe(30);
+  expect(guess(row("user", "长\n".repeat(200)))).toBe(340); // cut, with "Show all"
+  expect(guess(row("assistant", "```\na\nb\n```"))).toBeLessThan(guess(row("assistant", "```\na\nb\nc\n```")));
 });

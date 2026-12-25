@@ -7,14 +7,14 @@ import { v_flex, h_flex, TextView, TextareaState, Textarea, ScrollHandle } from 
 import { spaces, panes, terminals, focused, run, theme, layout, window, checking, notify, openOverlay, home, pickFiles, settings } from "herdr";
 import * as source from "./source.js";
 import { parsePrompt, samePrompt, isSameQuestion, isFreeText, rowOfOption, stepsTo, moveKeys } from "./prompt.js";
-import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, toolSummary, shorten, elapsed, modelName, tokens, turns, turnStart, userText, sender, isAsk, imagePaths, pieces, plainFences } from "./turns.js";
+import { rows, merge, stepsSummary, toolIcon, toolKind, toolName, toolSummary, shorten, elapsed, modelName, tokens, turns, turnStart, userText, sender, isAsk, guess, imagePaths, pieces, plainFences } from "./turns.js";
 import { icon, spinner, mono, toolDetail, todoList, picture } from "./parts.js";
 
 const WIDTH = 780;
 const PAGE = 60;
 const OLDER = 200; // messages kept read ahead of the ones drawn
 const ROWS = 40; // rows drawn at first, and added each time the top comes near
-const MOST = 120; // rows drawn at once: a redraw takes about 0.15 ms each, and Herdr stops long ones
+const MOST = 120; // rows left drawn at the end: a redraw takes about 0.15 ms each, and Herdr stops long ones
 const LIVE_TAIL = 4;
 const FONT = ".SystemUIFont"; // the app's own has no bold: **emphasis** would not show
 const TURNS = 80; // of the person's messages, read ahead for the lines at the side
@@ -85,13 +85,18 @@ export default class ChatView extends View {
     this.seen = null; // the terminal and turn last marked as looked at
     this.hold = null; // while that moves: {height, free, until}, see lift()
     this.status = null;
-    this.heights = new Map(); // row id -> its height
+    this.heights = new Map(); // row id -> its height, once drawn
+    this.guesses = new Map(); // row id -> guess() of it, until then
+    this.pivot = null; // the id of the row the drawn ones are laid out from, see conversation()
+    this.over = this.under = 0; // the room for all rows before it, and for it and all after
+    this.keep = null; // where to scroll to in the next frame, from the pivot
+    this.dragging = false; // a button is held: maybe on the scroll bar
+    this.lastY = 0;
     this.mark = this.hovered = null; // the ids of the turn in view, and of the line pointed at
     this.scaled = new Map(); // "height path" -> source.scaled()
     this.toScale = [];
     this.scaling = 0;
     this.frames = 0;
-    this.anchor = null;
     this.rest = Infinity; // where the last scroll to the end came to lie
     this.input = TextareaState.new({ placeholder: "Message…", rows: 1 });
     this.input.set_auto_grow(1, 9);
@@ -127,6 +132,8 @@ export default class ChatView extends View {
       this.panel = { kind: null, was: null, at: 0 };
       this.sizes = {};
       this.heights.clear();
+      this.guesses.clear();
+      this.pivot = this.keep = null;
       this.railAt = Infinity;
       this.stopping = 0;
       this.toBottom(cx, true);
@@ -201,26 +208,82 @@ export default class ChatView extends View {
   extend(cx) {
     const chat = this.chat, { groups, first, last } = this;
     if (!this.following || chat.phase !== "ready" || this.hidden) return;
-    if (chat.start > 0 && !chat.older && (this.above < OLDER || this.marks.length < TURNS)) this.loadOlder(cx, chat);
-    const { height } = this.scroll.viewport_size(), { y } = this.scroll.offset();
-    if (!height || this.anchor) return;
-    if (first > 0 && y < height * 2) this.draw(first - ROWS, Math.min(last, first + MOST - ROWS), cx);
-    else if (last < groups.length && y > this.scroll.content_size().height - height * 3) this.draw(Math.max(first, last + ROWS - MOST), last + ROWS, cx);
-    else if (last - first > ROWS * 3 && this.atBottom()) {
+    if (!this.dragging && chat.start > 0 && !chat.older && (this.above < OLDER || this.marks.length < TURNS)) this.loadOlder(cx, chat);
+    const { height } = this.scroll.viewport_size(), { y } = this.scroll.offset(), resting = y === this.lastY;
+    if (!height || !groups.length || this.keep !== null) return;
+    const p = place(groups, this.pivot);
+    if (this.dragging) this.ease(p, y, height, cx);
+    else this.lastY = y;
+    const top = this.over - this.span(first, p), end = this.over + this.span(p, last);
+    const ahead = height * (this.dragging ? 1 : 2); // fewer rows are drawn sooner
+    if ((first > 0 && y < top - height) || (last < groups.length && y > end)) this.drawAt(y, top, end, cx);
+    else if ((first > 0 && y < top + ahead) || (last < groups.length && y + height > end - ahead)) this.drawAround(p, y - this.over, cx);
+    else if (last - first > MOST && this.atBottom()) {
       chat.from = null; // back at the end: draw little again
       this.toBottom(cx);
-    }
+    } else if (!this.dragging && (resting || top < height * 2)) this.trueUp(p, y, cx);
   }
 
-  /** Draws the rows from..to, what is in view staying where it is. */
-  draw(from, to, cx) {
-    const { groups, first, last } = this, { y } = this.scroll.offset();
-    let top = 0, i = first;
-    while (i < last - 1 && top + (this.heights.get(groups[i].id) ?? 0) <= y) top += this.heights.get(groups[i++].id) ?? 0;
-    this.anchor = { id: groups[i].id, y: y - top };
-    this.between(Math.min(from, i), Math.max(to, i + 1));
-    this.rest = Infinity;
+  tall(r) {
+    if (!this.heights.has(r.id) && !this.guesses.has(r.id)) this.guesses.set(r.id, guess(r));
+    return this.heights.get(r.id) ?? this.guesses.get(r.id);
+  }
+
+  /** The height of the rows from..to. */
+  span(from, to) {
+    let sum = 0;
+    for (let i = from; i < to; i++) sum += this.tall(this.groups[i]);
+    return sum;
+  }
+
+  // Heights turned out other than guessed, or older messages came: the room is set right,
+  // what is in view staying where it is. Not under a drag, which counts on the room as it is.
+  trueUp(p, y, cx) {
+    const over = this.span(0, p), under = this.span(p, this.groups.length), by = over - this.over;
+    if (Math.abs(by) < 1 && Math.abs(under - this.under) < 1) return;
+    if (Math.abs(by) >= 1) {
+      this.keep = y - this.over;
+      this.rest += by;
+      this.over = over;
+    }
+    this.under = under;
     cx.notify();
+  }
+
+  // Under a drag, what the guesses were off by goes a little with every move, as a share of the
+  // way left to that end: the chat's first and last rows meet the ends of the bar.
+  ease(p, y, height, cx) {
+    const by = y - this.lastY, { over, under } = this;
+    const off = by < 0 ? over - this.span(0, p) : under - this.span(p, this.groups.length);
+    const shift = off * by / Math.max(1, Math.abs(by), by < 0 ? this.lastY : over + under - height - this.lastY);
+    if (Math.abs(shift) < 4 && Math.abs(off) >= 4 && y > 0) return; // wait for more of a move
+    this.lastY = y;
+    this.over += shift;
+    this.under -= shift;
+    if (shift) cx.notify();
+  }
+
+  /** Draws the rows in view and some screens of them before and after; the view is at `y` from row `p`. */
+  drawAround(p, y, cx) {
+    const { groups } = this, { height } = this.scroll.viewport_size(), more = height * (this.dragging ? 2 : 4);
+    let from = p, to, at = 0; // where `from`, then `to`, begins
+    while (from > 0 && at > y - more) at -= this.tall(groups[--from]);
+    while (from < groups.length - 1 && at + this.tall(groups[from]) < y - more) at += this.tall(groups[from++]);
+    for (to = from; to < groups.length && at < y + height + more; to++) at += this.tall(groups[to]);
+    this.between(from, Math.max(to, from + 1));
+    cx.notify();
+  }
+
+  /** Draws the rows around `y`, far from those drawn from `top` to `end`: found by its share of the room there. */
+  drawAt(y, top, end, cx) {
+    const { groups, first, last } = this, all = this.over + this.under, before = y < top;
+    const from = before ? 0 : last, to = before ? first : groups.length, room = before ? top : all - end;
+    let left = (before ? y : y - end) * this.span(from, to) / Math.max(1, room), i = from;
+    while (i < to - 1 && left > this.tall(groups[i])) left -= this.tall(groups[i++]);
+    this.pivot = groups[i].id;
+    this.over = Math.max(0, y - left);
+    this.under = all - this.over;
+    this.drawAround(i, left, cx);
   }
 
   between(from, to) {
@@ -233,11 +296,11 @@ export default class ChatView extends View {
   markTurn(cx) {
     if (!this.following || this.hidden) return;
     const line = this.atBottom() ? Infinity : this.scroll.offset().y + 60;
-    let top = 0, mark = null;
+    let top = this.over - this.span(this.first, Math.max(this.first, place(this.groups, this.pivot))), mark = null;
     for (const [i, r] of this.groups.entries()) {
       if (top > line || i >= this.last) break;
       if (r.item?.kind === "user" && !sender(r.item.text)) mark = r.id;
-      if (i >= this.first) top += this.heights.get(r.id) ?? 0;
+      if (i >= this.first) top += this.tall(r);
     }
     if (mark !== this.mark) { this.mark = mark; cx.notify(); }
   }
@@ -249,16 +312,14 @@ export default class ChatView extends View {
     const mine = ++this.settling; // ends a scroll to the end, too
     this.hidden = false;
     this.rest = Infinity;
-    cx.spawn(async (cx) => { // as in toBottom(): until the heights hold still, pictures' too
-      for (let i = 0, still = 0, was = -1; i < 40 && still < 3 && mine === this.settling; i++) {
-        this.anchor = { id, y: 8 };
-        const frame = this.frames;
+    this.pivot = this.groups[at].id;
+    this.over = this.span(0, at);
+    this.under = this.span(at, this.groups.length);
+    cx.spawn(async (cx) => { // more than once: near the end there may not be room enough until all has its height
+      for (let i = 0; i < 6 && mine === this.settling; i++) {
+        this.keep = 8;
         cx.notify();
-        await cx.sleep(25);
-        if (this.frames === frame) continue;
-        const { y } = this.scroll.offset();
-        still = y === was && !this.scaling && !this.toScale.length ? still + 1 : 0;
-        was = y;
+        await cx.sleep(40);
       }
     });
   }
@@ -269,6 +330,7 @@ export default class ChatView extends View {
     cx.spawn(async (cx) => {
       try {
         const { page } = await source.read(session, { limit: OLDER, before: start });
+        while (this.dragging) await cx.sleep(100); // more of them would shift the bar under the pointer
         if (chat.session === session && chat.start === start) {
           chat.items = merge(page.items, chat.items);
           chat.start = page.start;
@@ -694,15 +756,6 @@ export default class ChatView extends View {
       .when(r.seconds >= 10, (el) => el.child("·").child(`Worked for ${elapsed(r.seconds)}`));
   }
 
-  // Rows were added above: an empty child as tall as the view, lying where the view was,
-  // takes the scroll there in the same frame, whatever height those rows turn out to have.
-  keepPlace(index) {
-    const { height } = this.scroll.viewport_size(), { y } = this.anchor;
-    this.scroll.scroll_to_item(index);
-    this.anchor = null;
-    return div().id("keep-place").flex_none().w(1).h(height).mt(y).mb(-(height + y));
-  }
-
   conversation(t, working) {
     const chat = this.chat, out = [];
     const quiet = (id, child) => out.push(this.row(id, h_flex().w_full().gap(8).items_center().text_size(12.8).text_color(t.muted).child(child), 26));
@@ -719,20 +772,41 @@ export default class ChatView extends View {
     const end = place(groups, chat.to), last = end < first ? groups.length : end + 1;
     if (last === groups.length) chat.to = null;
     Object.assign(this, { groups, first, last, above: groups.slice(0, first).reduce((n, r) => n + (r.items?.length ?? 1), 0) });
-    const anchor = this.anchor && place(groups, this.anchor.id);
-    groups.forEach((r, i) => {
-      if (i < first || i >= last) return;
-      if (i === anchor) out.push(this.keepPlace(out.length));
-      const live = working && i === groups.length - 1;
+    if (!groups.length) this.pivot = null;
+    else {
+      let p = place(groups, this.pivot);
+      if (p < 0) [p, this.over, this.under] = [first, this.span(0, first), this.span(first, groups.length)];
+      const at = Math.max(first, Math.min(last - 1, p)), by = this.span(p, at) - this.span(at, p);
+      this.over += by;
+      this.under -= by;
+      this.pivot = groups[at].id;
+    }
+    // Two boxes: rows before the pivot stand on the floor of the first, the others hang from the
+    // ceiling of the second. The boxes keep their height while rows come, go and find theirs, so
+    // nothing in view moves and the scroll bar stays under the pointer.
+    const pivot = place(groups, this.pivot), before = v_flex().w_full().flex_none().justify_end().h(Math.max(0, this.over));
+    const after = v_flex().w_full().flex_none().when(last < groups.length, (el) => el.h(Math.max(0, this.under)));
+    for (let i = first; i < last; i++) {
+      const r = groups[i], live = working && i === groups.length - 1;
       const body = r.type === "steps" ? this.steps(t, r, live) : r.type === "end" ? this.end(t, r) : this.item(t, r.item);
-      out.push(this.row(`row-${r.id}`, body, r.type === "end" ? 8 : r.item?.kind === "user" ? 26 : 16).on_size_change((size) => { this.heights.set(r.id, size.height / (settings().zoom ?? 1)); }));
-    });
-    this.anchor = null;
+      (i < pivot ? before : after).child(this.row(`row-${r.id}`, body, r.type === "end" ? 8 : r.item?.kind === "user" ? 26 : 16).on_size_change((size) => { this.heights.set(r.id, size.height / (settings().zoom ?? 1)); }));
+    }
+    out.push(before, this.keeper(), after);
     if (!chat.to) this.latest(t, out, quiet);
     out.push(div().id("end-space").flex_none().h(20).w_full());
     this.rowCount = out.length;
     this.frames++;
     return out;
+  }
+
+  // An empty child as tall as the view, lying where the view is to be: scrolling to it goes
+  // there in the same frame.
+  keeper() {
+    const { height } = this.scroll.viewport_size(), y = this.keep, el = div().id("keeper").flex_none().w(1);
+    if (y === null) return el.h(0);
+    this.keep = null;
+    this.scroll.scroll_to_item(1);
+    return el.h(height).mt(y).mb(-(height + y));
   }
 
   // What comes after the last message.
@@ -970,6 +1044,11 @@ export default class ChatView extends View {
     const working = pane.status === "working", blocked = pane.status === "blocked";
     const drawer = this.drawer(t, pane), list = this.conversation(t, working || blocked), slash = this.slash(t);
     return page
+      .on_window_mouse_move((e, cx) => {
+        this.dragging = e.pressed_button === "left";
+        if (this.dragging) this.extend(cx); // at once, for a fast one to find rows
+      })
+      .on_window_mouse_up("left", () => { this.dragging = false; })
       .child(div().relative().flex_1().min_h(0).w_full().overflow_hidden()
         .child(div().absolute().left(0).bottom(0).w_full().h(this.hold?.height ?? "100%")
           .child(v_flex().id("chat-scroll").size_full().when(this.hidden, (el) => el.opacity(0)).overflow_y_scrollbar().track_scroll(this.scroll).children(list)))

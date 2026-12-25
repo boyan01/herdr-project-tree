@@ -237,6 +237,20 @@ export function pieces(text) {
   return out;
 }
 
+/** About how tall a row of rows() will be, for the scroll bar until it is drawn. */
+export function guess(r) {
+  if (r.type !== "item") return r.type === "end" ? 30 : 37;
+  const mine = r.item.kind === "user";
+  let sum = mine ? 44 : 16;
+  for (const p of pieces((r.item.text ?? "").slice(0, 20000))) {
+    const lines = p.copy.split("\n");
+    if (p.kind === "code") sum += 38 + lines.length * 21;
+    else if (p.kind === "table") sum += 10 + (lines.length - 1) * 37;
+    else for (const l of lines) if (l.trim()) sum += (mine ? 22 : 23) * Math.ceil((l.length + (l.match(/[\u2e80-\uffef]/g)?.length ?? 0)) * 7.2 / (mine ? 680 : 780)) + (/^\s*([-*]|\d+\.) /.test(l) ? 2 : mine ? 0 : 11);
+  }
+  return mine ? Math.min(sum, 340) : sum;
+}
+
 /** Markdown the way this app draws it best: a language on a fence only adds an empty line, and
  *  a <br> in a table shows as written. */
 export const plainFences = (text) => text.replace(/^(\s*(?:`{3,}|~{3,}))[^\n`]+$/gm, "$1").replace(/^\|.*<br.*$/gim, (row) => row.replace(/<br\s*\/?>/gi, " "));

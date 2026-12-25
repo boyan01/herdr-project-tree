@@ -53,6 +53,8 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   click. They slide open and shut (220ms) and a chat at its end moves up and down with them.
   The composer is one box, the text above and attach, model, branch, context and send below; it
   takes files and pasted images, Enter sends, "/" lists commands and skills over the chat. The terminal stays alive across switches.
+  Only rows some screens around the view are drawn; the rest keep room of a guessed height, so the
+  scroll bar covers all messages read and a drag on it never finds the chat's height changed.
   A finished agent whose chat shows in the active window counts as looked at (label `herdr.seen`).
 - **Status bar** (28px): machine, branch, agent count and how many need you; on the right
   "Copy reply" (when the focused pane runs an agent) and the command palette hint.
