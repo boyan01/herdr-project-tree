@@ -72,6 +72,9 @@ export default class ChatView extends View {
     this.rowCount = 0;
     this.settling = 0;
     this.groups = [];
+    this.scaled = new Map(); // "height path" -> source.scaled()
+    this.toScale = [];
+    this.scaling = 0;
     this.frames = 0;
     this.anchor = null;
     this.rest = Infinity; // where the last scroll to the end came to lie
@@ -86,7 +89,7 @@ export default class ChatView extends View {
     cx.spawn(() => source.preparePictures());
     cx.timer.every(1000, (cx) => this.tick(cx));
     // Reads what the app already has in memory, so often is cheap; switching waits for it.
-    cx.timer.every(100, (cx) => { this.sync(cx); this.extend(cx); });
+    cx.timer.every(100, (cx) => { this.sync(cx); this.extend(cx); this.scaleSome(cx); });
   }
 
   // ---- which conversation, and following it ----
@@ -434,11 +437,29 @@ export default class ChatView extends View {
   }
 
   picture(id, path, height) {
-    return picture(id, path, height, () => {
+    const key = `${height} ${path}`;
+    if (!this.scaled.has(key)) this.scaled.set(key, null), this.toScale.push({ key, path, height });
+    return picture(id, this.scaled.get(key), height, WIDTH - 60, () => {
       const all = [...new Set(this.chat.items.flatMap((it) => this.picturesOf(it)))], index = all.indexOf(path);
       const images = (index < 0 ? [path] : all).map((p) => ({ path: p, draw: source.drawn(p) }));
       openOverlay({ mod: "image-view", kind: "dialog", frame: "none", width: 0.94, height: 0.92, props: { images, index: Math.max(0, index) } });
     });
+  }
+
+  // Asked for while drawing, made after: a few at a time, the latest messages' first.
+  scaleSome(cx) {
+    while (this.scaling < 4 && this.toScale.length) {
+      const { key, path, height } = this.toScale.pop();
+      this.scaling++;
+      cx.spawn(async (cx) => {
+        try { this.scaled.set(key, await source.scaled(path, height)); } catch (e) {
+          console.warn("chat-view picture", path, words(e));
+          this.scaled.set(key, { draw: source.drawn(path), width: 1500, height: 1000 }); // the app may still know the format
+        }
+        this.scaling--;
+        cx.notify();
+      });
+    }
   }
 
   strip(id, paths, height) {

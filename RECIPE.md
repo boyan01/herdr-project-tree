@@ -41,7 +41,8 @@ Left to right: the sidebar (268px, `chrome` background), then the work column.
   run of thinking and tool calls folded to one line ("Ran 2 commands, edited 1 file 12s"; open,
   every call with its command, diff and result; the last 4 show while the agent works). Pictures
   always show, those a tool read under its folded line and those a message names by path with
-  the message; a click opens them large (`mods/image-view`, arrow keys page). A
+  the message; a click opens them large (`mods/image-view`: click, pinch, mouse wheel or +/- zoom, drag
+  moves, arrow keys page). Small ones are copies scaled with `sips` (`scaled.sh`). A
   finished turn ends with Copy, the time and "Worked for …". Above the composer: open tasks,
   what the agent is doing now with Stop, and, when it is `blocked`, its question with the
   choices to click. The composer takes files and pasted images, Enter sends, "/" lists commands

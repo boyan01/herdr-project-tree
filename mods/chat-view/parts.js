@@ -2,7 +2,6 @@
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { settings, theme } from "herdr";
-import { drawn } from "./source.js";
 import { isTodo, lineDiff } from "./turns.js";
 
 export const icon = (name, size, color) => svg(`mods/chat-view/icons/${name}.svg`).size(size).flex_none().text_color(color);
@@ -68,6 +67,9 @@ export function toolDetail(t, id, tool) {
   return body;
 }
 
-export const picture = (id, path, height, open) =>
-  div().id(id).flex_none().max_w("100%").rounded(8).border_1().border_color(theme().border).overflow_hidden().cursor_pointer().hover((s) => s.opacity(0.85)).on_click(open)
-    .child(image(drawn(path)).h(height).max_w("100%").rounded(8));
+/** `made` is source.scaled()'s answer; null while it is being made. */
+export const picture = (id, made, height, widest, open) => {
+  const ratio = made ? made.width / made.height : 1.5, h = Math.round(Math.min(height, made ? made.height : height, widest / ratio)), w = Math.round(h * ratio);
+  return div().id(id).w(w).h(h).flex_none().bg(theme().raised).rounded(8).border_1().border_color(theme().border).overflow_hidden().cursor_pointer().hover((s) => s.opacity(0.85)).on_click(open)
+    .when(Boolean(made), (el) => el.child(image(made.draw).w(w).h(h).rounded(8)));
+};

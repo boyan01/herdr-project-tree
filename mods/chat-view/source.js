@@ -47,7 +47,7 @@ const CACHE = () => `${home()}/Library/Caches/herdr-chat-view`;
 const linkOf = (path) => `links/${[...path].reduce((h, c) => (Math.imul(h, 31) + c.codePointAt(0)) >>> 0, 7).toString(36)}-${path.split("/").pop()}`;
 
 export const preparePictures = () =>
-  exec("sh", ["-c", 'mkdir -p "$1/links" "$1/pasted" "$1/images" && ln -sfn "$1" "$2"', "sh", CACHE(), `${dir()}/.pictures`]);
+  exec("sh", ["-c", 'mkdir -p "$1/links" "$1/pasted" "$1/images" "$1/scaled" && find "$1/scaled" -type f -mtime +30 -delete; ln -sfn "$1" "$2"', "sh", CACHE(), `${dir()}/.pictures`]);
 /** Makes those of `paths` that are files drawable, as `drawn(path)`; resolves with them. */
 export async function linkPictures(paths) {
   const args = paths.flatMap((p) => [p, `${CACHE()}/${linkOf(p)}`]);
@@ -56,6 +56,14 @@ export async function linkPictures(paths) {
 }
 export const drawn = (path) =>
   `mods/chat-view/.pictures/${path.startsWith(CACHE() + "/") ? path.slice(CACHE().length + 1) : linkOf(path)}`;
+
+/** See scaled.sh: {draw, width, height}, the size being the original's. */
+export async function scaled(path, height) {
+  const r = await exec(`${dir()}/scaled.sh`, [path, String(Math.round(height))]);
+  const [, width, tall, draw] = /^(\d+) (\d+) (.+)/.exec(r.stdout) ?? [];
+  if (!draw) throw new Error(r.stderr.trim() || "not a picture");
+  return { draw, width: Number(width), height: Number(tall) };
+}
 
 /** Saves the clipboard's picture as a PNG and returns its path; null when it holds none. */
 export async function clipboardImage() {

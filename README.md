@@ -22,7 +22,7 @@ herdr-app do layout.switch '{"name":"tree"}'
 
 `ctrl-shift-l` cycles back to the shipped layout; deleting the files removes it.
 
-Before installing, know that the mods run programs (`python3`, `hc`, `lsof`, `ps`, `pbcopy`)
+Before installing, know that the mods run programs (`python3`, `hc`, `lsof`, `ps`, `pbcopy`, `sips`)
 and read agent session files outside their folder: `~/.claude`, `~/.codex`, `~/.pi`,
 `~/.gemini/antigravity-cli`. Chat keeps the images it
 shows in `~/Library/Caches/herdr-chat-view`. Nothing reaches the network, apart from Go fetching
